@@ -19,6 +19,7 @@ mod remote;
 mod smtp;
 mod store;
 mod tls;
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -36,11 +37,12 @@ use store::{Box as MailBox, Draft, Line, List, Settings, Signature, Waiting};
 use tauri::http::{Request, Response};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, DragDropEvent, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Url, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+use updates::Updates;
 use zeroize::Zeroizing;
 
 type Core<'a> = State<'a, Arc<Engine>>;
@@ -624,7 +626,7 @@ fn closing(app: &AppHandle) {
         if !app.state::<Closing>().0.load(SeqCst) {
             let core = app.state::<Arc<Engine>>().inner().clone();
             let _ = core.quit(Quit::Keep).await;
-            app.exit(0);
+            updates::leave(&app);
         }
     });
 }
@@ -635,7 +637,7 @@ async fn quit(app: AppHandle, core: Core<'_>, how: Quit) -> Result<Left> {
     let left = core.quit(how).await?;
     let stay = left.held + left.going > 0 || (how == Quit::Send && left.failed > 0);
     if !stay {
-        app.exit(0);
+        updates::leave(&app);
     }
     Ok(left)
 }
@@ -713,9 +715,56 @@ fn mark_as_from_internet(path: &std::path::Path) {
 fn open_outside(app: &AppHandle, url: &Url) {
     match url.scheme() {
         "http" | "https" => drop(app.opener().open_url(url.as_str(), None::<&str>)),
-        "mailto" => drop(app.emit("mailto", url.as_str())),
+        "mailto" => mailto(app, url.as_str()),
         _ => {}
     }
+}
+
+/// The mailto: address Talaria was opened with, until the interface takes it.
+#[derive(Default)]
+struct OpenedWith(Mutex<Option<String>>);
+
+fn mailto(app: &AppHandle, url: &str) {
+    let opened = app.state::<OpenedWith>().inner();
+    *opened.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.to_owned());
+    let _ = app.emit("mailto", ());
+}
+
+#[tauri::command(async)]
+fn opened_with(opened: State<OpenedWith>) -> Option<String> {
+    opened.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Windows starts another Talaria for a mailto: link or a second click on the icon. It hands over
+/// what it was started with and ends.
+fn opened_again(app: &AppHandle, args: &[String]) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    if let Some(url) = address(args) {
+        mailto(app, url);
+    }
+}
+
+fn address(args: &[String]) -> Option<&str> {
+    let first = args.get(1)?;
+    let start = first.get(..7)?;
+    start.eq_ignore_ascii_case("mailto:").then_some(first)
+}
+
+// ---- updates
+
+#[tauri::command(async)]
+fn update_state(app: AppHandle) -> updates::Shown {
+    updates::shown(&app)
+}
+
+/// Quits like closing the window does, with the same questions.
+#[tauri::command]
+async fn restart_to_update(app: AppHandle) {
+    updates::restart_after(&app, true);
+    closing(&app);
 }
 
 #[tauri::command(async)]
@@ -885,7 +934,23 @@ fn set_color(core: Core, account: i64, color: u8) -> Result<()> {
 
 fn main() {
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    tauri::Builder::default()
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // The installer starts the new file once, so that Windows checks it then and not at the first
+    // real start, where it would take most of a second.
+    if args.get(1).is_some_and(|a| a == "--installed") {
+        return;
+    }
+    // Has its own data folder and may run next to a real Talaria.
+    let testing = cfg!(debug_assertions) && std::env::var_os("TALARIA_DATA").is_some();
+    let mut builder = tauri::Builder::default();
+    if !testing {
+        let again = |app: &AppHandle, args: Vec<String>, _| opened_again(app, &args);
+        builder = builder.plugin(tauri_plugin_single_instance::init(again));
+    }
+    builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("mail", |ctx, req, responder| {
@@ -898,20 +963,29 @@ fn main() {
         .manage(Importing::default())
         .manage(Closing::default())
         .manage(Viewer::default())
+        .manage(Updates::default())
+        .manage(OpenedWith(Mutex::new(address(&args).map(str::to_owned))))
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(e) => dropped(window.app_handle(), e),
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                updates::restart_after(window.app_handle(), false);
                 closing(window.app_handle());
             }
             _ => {}
         })
-        .setup(|app| {
+        .setup(move |app| {
             let mut dir = app.path().app_local_data_dir()?;
             if cfg!(debug_assertions)
                 && let Some(test) = std::env::var_os("TALARIA_DATA")
             {
                 dir = test.into();
+            }
+            // The uninstaller asks for this before it deletes the data folder, which knows the names.
+            if args.get(1).is_some_and(|a| a == "--forget-passwords") {
+                creds::init()?;
+                forget_passwords(&dir.join("talaria.db"));
+                std::process::exit(0);
             }
             std::fs::create_dir_all(&dir)?;
             creds::init()?;
@@ -941,6 +1015,7 @@ fn main() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            updates::watch(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1000,8 +1075,46 @@ fn main() {
             message_html,
             save_look,
             set_color,
-            open_link
+            open_link,
+            opened_with,
+            update_state,
+            restart_to_update
         ])
-        .run(tauri::generate_context!())
-        .expect("Talaria failed to start");
+        .build(tauri::generate_context!())
+        .expect("Talaria failed to start")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                updates::install(app);
+            }
+        });
+}
+
+fn forget_passwords(db: &std::path::Path) {
+    let Some(db) = db.exists().then(|| db::open_reader(db).ok()).flatten() else {
+        return;
+    };
+    for account in store::accounts(&db).unwrap_or_default() {
+        let _ = engine::forget_keys(&account.secret);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::address;
+
+    #[test]
+    fn only_mail_addresses_are_taken_from_the_command_line() {
+        let start = |arg: &str| address(&["talaria.exe".into(), arg.into()]).map(str::to_owned);
+        assert_eq!(start("MAILTO:a@x.test"), Some("MAILTO:a@x.test".into()));
+        for other in [
+            "--flag",
+            "https://x.test",
+            "mailt",
+            "",
+            "\u{e9}\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert_eq!(start(other), None, "{other}");
+        }
+        assert_eq!(address(&["talaria.exe".into()]), None);
+    }
 }

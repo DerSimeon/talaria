@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, reason, type Account } from "./api";
+  import { api, reason, type Account, type UpdateState } from "./api";
   import Icon from "./Icon.svelte";
   import { CHOICES, look, QUICK, reset, set, type Quick } from "./look.svelte";
 
-  type Props = { accounts: Account[]; close: () => void; ask: (which: "keys" | "writing") => void; say: (text: string) => void };
-  let { accounts, close, ask, say }: Props = $props();
+  type Props = { accounts: Account[]; update: UpdateState | null; close: () => void; ask: (which: "keys" | "writing") => void; say: (text: string) => void };
+  let { accounts, update, close, ask, say }: Props = $props();
 
   type Three = "accounts" | "folders" | "mail";
   type Bar = [x: number, y: number, w: number, h: number, c: "p" | "g" | "a", r?: number];
@@ -107,6 +107,7 @@
     </div>
     <hr />
     <button type="button" class="tb" onclick={() => { reset(); say("Layout and appearance are back to their defaults."); }}>Reset layout and appearance</button>
+    {#if update}<p>Talaria {update.version}{#if update.refused}. The last update was refused, because its signature is not valid. Talaria tries again later.{:else if update.ready}. Version {update.ready} is installed when you close Talaria.{/if}</p>{/if}
   </div>
 </aside>
 

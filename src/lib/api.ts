@@ -69,6 +69,7 @@ export type Shown = {
   name: string; size: number; kind: "image" | "video" | "audio" | "pdf" | "markdown" | "text" | "code" | "zip" | "other";
   text: string | null; cut: boolean; page: string | null; entries: Entry[]; unsafe_names: number;
 };
+export type UpdateState = { version: string; ready: string | null; notes: string; refused: boolean };
 export type CoreEvent =
   | { type: "changed"; account: number }
   | { type: "status"; account: number; status: Status }
@@ -145,6 +146,10 @@ export const api = {
   html: (id: number, images: boolean) => invoke<string>("message_html", { id, images }),
   showFile: (file: Spec) => invoke<Shown>("show_file", { file }),
   fileBytes: (file: Spec) => invoke<ArrayBuffer>("file_bytes", { file }),
+  /** The mailto: address Talaria was opened with. Only once. */
+  openedWith: () => invoke<string | null>("opened_with"),
+  updateState: () => invoke<UpdateState>("update_state"),
+  restartToUpdate: () => invoke<void>("restart_to_update"),
   closeFile: () => invoke<void>("close_file"),
   saveFile: (file: Spec) => invoke<boolean>("save_file", { file }),
   setColor: (account: number, color: number) => invoke<void>("set_color", { account, color }),

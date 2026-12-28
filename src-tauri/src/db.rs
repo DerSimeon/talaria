@@ -27,7 +27,11 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// A second connection that can only read, so that the interface never waits for a sync to write.
 pub fn open_reader(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    // A search for a common word looks up every message. SQLite's usual 2 MB would read the same
+    // pages from the file again and again.
+    conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -32768;",
+    )?;
     Ok(conn)
 }
 

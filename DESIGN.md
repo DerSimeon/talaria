@@ -77,3 +77,30 @@ accounts keep working.
 - Archives are a plain tree. Files hidden for safety are mentioned above it.
 - What cannot be shown says why and offers Save as. Text and code use a monospace font with line numbers for code, without syntax colours.
 - Markdown and mail stay on white paper in both themes.
+
+## Icon, installer and updates
+
+- The icon is the wing of a talaria, the winged sandal of Hermes: three white feathers on flat blue
+  (`#1f4fa8`). Source: `design/icon.svg`. `bunx tauri icon design/icon.svg` makes the sizes; the
+  installer's picture shows the same wing, cropped.
+- The installer has one page with every choice, a progress page and an end page. It uses the app's
+  font (Onest), white, and the blue only for the wing and the progress bar.
+- Removing Talaria keeps the user's data unless they tick a box. The box says what would be lost.
+- An update is one line above the mail with **What's new**, **Restart now** and **Later**. It never
+  opens a window by itself and never takes the focus.
+
+## Measured on 2026-12-28
+
+Release build, 50,000 cached messages, Core i9-12900K, 143 Hz display.
+
+| | Target | Median | Worst |
+|---|---|---|---|
+| Start to visible inbox (10 starts) | 1,000 ms | 664 ms | 829 ms |
+| First start after installing (5) | 1,000 ms | 692 ms | 1,239 ms |
+| Open a cached message (40) | 50 ms | 14 ms | 29 ms |
+| Search, slowest word | 100 ms | 81 ms | 93 ms |
+| Scrolling, frames slower than 60 fps | 0 | 1 of 849 | 21 ms |
+| Fast fling, frames slower than 60 fps | 0 | 28 of 613 | 35 ms |
+
+Search times are without the 100 ms pause that waits for the next key. A start right after a reboot,
+with nothing in Windows' file cache, has not been measured.

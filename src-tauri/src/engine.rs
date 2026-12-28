@@ -132,7 +132,7 @@ fn save_keys(secret: &str, keys: &Keys) -> Result<()> {
     Ok(())
 }
 
-fn forget_keys(secret: &str) -> Result<()> {
+pub fn forget_keys(secret: &str) -> Result<()> {
     creds::delete(&outgoing_key(secret))?;
     Ok(creds::delete(secret)?)
 }

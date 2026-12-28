@@ -3,7 +3,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount, tick } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type QuoteOf, type Refused, type Waiting, type Writing } from "./lib/api";
+  import { api, reason, type Account, type UpdateState, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type QuoteOf, type Refused, type Waiting, type Writing } from "./lib/api";
   import Accounts from "./lib/Accounts.svelte";
   import Composer from "./lib/Composer.svelte";
   import Customize from "./lib/Customize.svelte";
@@ -13,6 +13,7 @@
   import Import from "./lib/Import.svelte";
   import Keys from "./lib/Keys.svelte";
   import { fit, keyOf, look, shortcutFor, tip, type Shortcut } from "./lib/look.svelte";
+  import { passKeys } from "./lib/frame";
   import MessageList from "./lib/MessageList.svelte";
   import Outgoing from "./lib/Outgoing.svelte";
   import Reader from "./lib/Reader.svelte";
@@ -52,9 +53,12 @@
   let writing = $state.raw<{ start: Writing; note: string; fresh: boolean } | null>(null);
   /** Messages that were waiting when Talaria stopped and are drafts now. */
   let restored = $state(0);
+  let update = $state.raw<UpdateState | null>(null);
+  /** The bar was closed. The update still installs when Talaria closes. */
+  let later = $state(false);
   let left = $state({ held: 0, going: 0 });
   let toast = $state("");
-  let dialog = $state<"" | "keys" | "account" | "password" | "remove" | "erase" | "writing" | "quit">("");
+  let dialog = $state<"" | "keys" | "account" | "password" | "remove" | "erase" | "writing" | "quit" | "news">("");
   let erasing = $state.raw<number[]>([]);
   let password = $state("");
   let refused = $state("");
@@ -199,16 +203,19 @@
       listen<{ message: string }>("refused", ({ payload }) => say(payload.message)),
       listen<{ account: number; id: number }>("arrived", ({ payload }) => arrived(payload)),
       listen("closing", closing),
-      listen<string>("mailto", ({ payload }) => write(fromMailto(payload, writer()))),
+      listen("mailto", mailto),
+      listen("update", () => loadUpdate()),
     ];
     (async () => {
       await Promise.all(off);
       providers = await api.providers();
       await loadAccounts();
-      await Promise.all([load(true), loadUnread(), loadOutbox()]);
+      await Promise.all([load(true), loadUnread(), loadOutbox(), loadUpdate()]);
+      requestAnimationFrame(() => performance.mark("inbox"));
       const before = await api.restored();
       restored = before.held;
       if (before.open) writing = { start: await api.editDraft(-before.open), note: "Restored from before Talaria closed.", fresh: false };
+      await mailto();
     })().catch((e) => (failed = reason(e)));
     return () => off.forEach((o) => o.then((f) => f()));
   });
@@ -335,6 +342,12 @@
     }
   }
   const undo = (w: Waiting) => settle(w, "edit");
+
+  async function mailto() {
+    const url = accounts?.length ? await api.openedWith() : null;
+    if (url) await write(fromMailto(url, writer()));
+  }
+  const loadUpdate = async () => { update = await api.updateState(); later = false; };
 
   // ---- quitting
   async function closing() {
@@ -534,6 +547,14 @@
           <button type="button" class="tb" onclick={() => (restored = 0)}>Close</button>
         </div>
       {/if}
+      {#if update?.ready && !later}
+        <div class="banner news">
+          <span><b>Talaria {update.ready} is ready.</b> It is installed the next time you close Talaria.</span>
+          <button type="button" class="tb" onclick={() => ask("news")}>What’s new</button>
+          <button type="button" class="tb" onclick={() => api.restartToUpdate().catch((e) => say(reason(e)))}>Restart now</button>
+          <button type="button" class="ib" title="Later" aria-label="Later" onclick={() => (later = true)}><Icon name="close" /></button>
+        </div>
+      {/if}
       {#each undecided as w (w.id)}
         <div class="banner">
           <span>{#if w.state === "uncertain"}<b>Delivery uncertain:</b> “{w.subject || "No subject"}” to {w.to}. {w.error} It may have arrived. Sending again could deliver it twice.
@@ -589,7 +610,7 @@
         {/if}
       </section>
     </main>
-    {#if customizing}<Customize {accounts} close={() => (customizing = false)} {ask} {say} />{/if}
+    {#if customizing}<Customize {accounts} {update} close={() => (customizing = false)} {ask} {say} />{/if}
   </div>
   {#if writing}
     <Composer bind:this={composer} {...writing} {accounts} close={() => (writing = null)} {say} />
@@ -597,11 +618,15 @@
 {/if}
 
 {#if dialog}
-  <dialog bind:this={modal} class={dialog} oncancel={(e) => { if (dialog === "quit" && busy) e.preventDefault(); }} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", writing: "Signatures", quit: "Close Talaria", erase: "Delete forever" }[dialog]}>
+  <dialog bind:this={modal} class={dialog} oncancel={(e) => { if (dialog === "quit" && busy) e.preventDefault(); }} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", writing: "Signatures", quit: "Close Talaria", erase: "Delete forever", news: "What’s new" }[dialog]}>
     {#if dialog === "keys"}
       <Keys close={() => modal?.close()} />
     {:else if dialog === "writing"}
       <Signatures accounts={accounts ?? []} {account} close={() => modal?.close()} />
+    {:else if dialog === "news"}
+      <h2>What’s new in Talaria {update?.ready}</h2>
+      <iframe title="Release notes" sandbox="allow-same-origin allow-popups" srcdoc={update?.notes} onload={(e) => passKeys(e.currentTarget as HTMLIFrameElement)}></iframe>
+      <div class="actions"><button type="button" class="tb" onclick={() => modal?.close()}>Close</button></div>
     {:else if dialog === "quit"}
       {#if busy}
         <h2>Sending…</h2>
@@ -742,7 +767,10 @@
   .toast { max-width: 100%; padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translateY(calc(12px * var(--rise))); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
   .drop { position: fixed; inset: 0.5rem; z-index: 40; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); font-size: 1.3rem; font-weight: 650; }
   .toast.up { opacity: 1; transform: none; }
-  dialog:is(.writing, .keys) { width: min(38rem, calc(100vw - 24px)); }
+  .news { background: var(--pick); color: var(--ink); }
+  dialog.news { background: var(--sheet); }
+  dialog iframe { width: 100%; height: min(24rem, 55vh); margin: 0.7rem 0; border: 1px solid var(--line); border-radius: var(--r); background: #fff; color-scheme: light; }
+  dialog:is(.writing, .keys, .news) { width: min(38rem, calc(100vw - 24px)); }
   .mail-below main { grid-template: minmax(0, 2fr) minmax(0, 3fr) / minmax(0, 1fr); }
   .mail-full main { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
   .mail-full .panel { grid-area: 1 / 1; }

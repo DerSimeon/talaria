@@ -365,7 +365,7 @@ fn text(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-fn markdown(text: &str) -> String {
+pub fn markdown(text: &str) -> String {
     use pulldown_cmark::{Options, Parser, html};
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;

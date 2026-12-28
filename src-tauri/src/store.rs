@@ -1439,6 +1439,7 @@ mod tests {
     }
 
     /// cargo test many -- --ignored --nocapture
+    /// With TALARIA_MANY=<file>, the database is kept there, to measure the app with it.
     #[test]
     #[ignore = "a measurement"]
     fn many_messages() {
@@ -1458,6 +1459,11 @@ mod tests {
                 })
                 .collect();
             add_messages(&mut db, inbox, &batch, None).unwrap();
+        }
+        if let Some(to) = std::env::var_os("TALARIA_MANY") {
+            db.execute("VACUUM INTO ?1", [to.to_string_lossy()])
+                .unwrap();
+            return;
         }
         let db = crate::db::open_reader(&dir.path().join("t.db")).unwrap();
         let time = |what: &str, f: &dyn Fn() -> usize| {

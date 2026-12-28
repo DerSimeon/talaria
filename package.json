@@ -8,7 +8,7 @@
     "build": "bunx --bun vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "mailserver": "bun scripts/mailserver.ts",
-    "test": "bun test src && bun scripts/mailserver.ts --prepare && cargo test --manifest-path src-tauri/Cargo.toml --locked",
+    "test": "bun test src scripts && bun scripts/mailserver.ts --prepare && cargo test --manifest-path src-tauri/Cargo.toml --locked",
     "tauri": "tauri"
   },
   "dependencies": {
