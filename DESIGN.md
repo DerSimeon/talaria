@@ -57,3 +57,10 @@ and connection errors appear as one bar above the mail, naming the account and t
 accounts keep working.
 
 **Keyboard.** Every action has a key, `?` lists them, `Ctrl 1` to `Ctrl 9` switch accounts, and focus is always visible.
+
+## Writing and sending
+
+- **Composer:** a sheet above the mail, never a separate window. The text sits on white paper in both themes, because that is what recipients see. Closing never asks; what was written is in Drafts.
+- **Undo send:** a dark bar at the bottom centre with the countdown and Undo (`Ctrl Z`). The same bar shows progress while sending. Messages that need a decision move to a banner above the mail.
+- **Attachments:** chips above the send button. A thin accent line along the bottom shows copying progress. The size warning uses the banner colours.
+- **Confirmations inside the composer** replace the button row instead of opening a dialog on top of it.

@@ -469,8 +469,14 @@ impl Conn {
         within(&host, self.session.create(path)).await
     }
 
-    /// Saves a sent message, unless the server has already put it there.
-    pub async fn save_sent(&mut self, path: &str, message_id: &str, raw: &[u8]) -> Result<()> {
+    /// Saves a message of the user's own, unless it is there already.
+    pub async fn save(
+        &mut self,
+        path: &str,
+        message_id: &str,
+        flags: &str,
+        raw: &[u8],
+    ) -> Result<()> {
         let host = self.host.clone();
         within(&host, self.session.examine(path)).await?;
         let query = format!("HEADER Message-ID \"<{message_id}>\"");
@@ -480,13 +486,10 @@ impl Conn {
         {
             return Ok(());
         }
-        timeout(
-            WAIT * 5,
-            self.session.append(path, Some("(\\Seen)"), None, raw),
-        )
-        .await
-        .map_err(|_| Fail::timeout(&host))?
-        .map_err(|e| fail(&host, e))
+        timeout(WAIT * 5, self.session.append(path, Some(flags), None, raw))
+            .await
+            .map_err(|_| Fail::timeout(&host))?
+            .map_err(|e| fail(&host, e))
     }
 }
 

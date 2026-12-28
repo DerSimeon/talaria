@@ -1,4 +1,4 @@
-import type { Draft, Origin, Person } from "./api";
+import type { Draft, Origin, Person, QuoteOf } from "./api";
 
 const DAY = 86_400_000;
 const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -51,18 +51,29 @@ export function links(text: string) {
 const written = (p: Person) => (p.name ? `"${p.name.replace(/["\\]/g, "")}" <${p.addr}>` : p.addr);
 export type ReplyMode = "reply" | "all" | "forward";
 
-export function answer(mode: ReplyMode, o: Origin, id: number, me: { id: number; email: string }): Draft {
+/** The block of my signature. One inside a quoted message is somebody else's. */
+export const signed = (page: Document) => [...page.querySelectorAll<HTMLElement>(".signature")].find((x) => !x.closest("blockquote"));
+/** The saved signature a block still shows unchanged. Anything else holds words of the user and must stay. */
+export const sameSignature = <T extends { html: string }>(block: HTMLElement | undefined, all: T[]) =>
+  block && all.find((s) => block.innerHTML === new DOMParser().parseFromString(`<br>${s.html}`, "text/html").body.innerHTML);
+
+export const blank = (account: number): Draft => ({
+  id: 0, account, to: "", cc: "", bcc: "", subject: "", rich: true, html: "", body: "", reply_to: null, answers: false, signature: null,
+});
+
+/** Who an answer goes to and how it introduces the original. The original itself is added in Rust. */
+export function answer(mode: ReplyMode, o: Origin, id: number, me: { id: number; email: string }): { draft: Draft; quote: QuoteOf } {
   const mine = (p: Person) => p.addr.toLowerCase() === me.email.toLowerCase();
-  const prefix = mode === "forward" ? "Fwd: " : "Re: ";
-  const known = mode === "forward" ? /^(fwd?|wg)\s*:/i : /^(re|aw)\s*:/i;
+  const forward = mode === "forward";
+  const known = forward ? /^(fwd?|wg)\s*:/i : /^(re|aw)\s*:/i;
   const draft: Draft = {
-    account: me.id, to: "", cc: "", bcc: "", reply_to: mode === "forward" ? null : id,
-    subject: known.test(o.subject) ? o.subject : prefix + o.subject, body: "",
+    ...blank(me.id), answers: true, reply_to: forward ? null : id,
+    subject: known.test(o.subject) ? o.subject : (forward ? "Fwd: " : "Re: ") + o.subject,
   };
-  const text = o.text.replace(/\r\n/g, "\n").trimEnd();
-  if (mode === "forward") {
-    draft.body = `\n\n---------- Forwarded message ----------\nFrom: ${written(o.from)}\nDate: ${fullDate(o.date)}\nSubject: ${o.subject}\nTo: ${o.to.map(written).join(", ")}\n\n${text}`;
-    return draft;
+  if (forward) {
+    const cc = o.cc.length ? `\nCC: ${o.cc.map(written).join(", ")}` : "";
+    const intro = `---------- Forwarded message ----------\nFrom: ${written(o.from)}\nDate: ${fullDate(o.date)}\nSubject: ${o.subject}\nTo: ${o.to.map(written).join(", ")}${cc}`;
+    return { draft, quote: { id, intro, forward } };
   }
   // Answering a message I sent continues the conversation with the people it went to.
   const back = o.reply_to.length ? o.reply_to : [o.from];
@@ -73,13 +84,12 @@ export function answer(mode: ReplyMode, o: Origin, id: number, me: { id: number;
     const rest = [...o.to, ...o.cc].filter((p) => p.addr && !seen.has(p.addr.toLowerCase()) && seen.add(p.addr.toLowerCase()));
     draft.cc = rest.map(written).join(", ");
   }
-  draft.body = `\n\nOn ${fullDate(o.date)}, ${label(o.from)} wrote:\n${text.split("\n").map((l) => (l.startsWith(">") ? ">" + l : "> " + l)).join("\n")}`;
-  return draft;
+  return { draft, quote: { id, intro: `On ${fullDate(o.date)}, ${label(o.from)} wrote:`, forward } };
 }
 
 /** mailto: links can carry more than an address, such as bcc; only what the user will see is used. */
 export function fromMailto(url: string, account: number): Draft {
   const u = new URL(url);
   const get = (k: string) => u.searchParams.get(k) ?? "";
-  return { account, to: decodeURIComponent(u.pathname), cc: get("cc"), bcc: "", subject: get("subject"), body: get("body"), reply_to: null };
+  return { ...blank(account), to: decodeURIComponent(u.pathname), cc: get("cc"), subject: get("subject"), body: get("body") };
 }

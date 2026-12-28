@@ -10,6 +10,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("accounts.sql"),
     include_str!("threads.sql"),
     include_str!("kinds.sql"),
+    include_str!("writing.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -109,5 +110,33 @@ mod tests {
             conn.execute(&ACCOUNT.replacen("'implicit'", "'none'", 1), [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unsent_mail_survives_the_new_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let mut old = Connection::open(&path).unwrap();
+        old.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        migrate(&mut old, &MIGRATIONS[..4]).unwrap();
+        old.execute_batch(ACCOUNT).unwrap();
+        for state in ["failed", "uncertain", "data"] {
+            old.execute(
+                "INSERT INTO outbox (account_id, state, message_id, draft, raw, created) VALUES (1, ?1, 'm', ?2, x'41', 5)",
+                [state, r#"{"account":1,"to":"b@example.test","cc":"","bcc":"","subject":"S","body":"text","reply_to":null}"#],
+            )
+            .unwrap();
+        }
+        drop(old);
+        let new = open(&path).unwrap();
+        crate::store::recover_outbox(&new).unwrap();
+        let states: Vec<_> = crate::store::outbox(&new)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.state)
+            .collect();
+        assert_eq!(states, ["failed", "uncertain", "uncertain"]);
+        let d = crate::store::draft(&new, 1).unwrap();
+        assert_eq!((d.body.as_str(), d.rich), ("text", false));
     }
 }

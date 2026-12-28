@@ -1,15 +1,27 @@
 //! Hands one message to the outgoing server and is exact about how far it got.
 
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use lettre::Address;
 use lettre::transport::smtp::Error;
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
+use lettre::transport::smtp::client::{
+    AsyncSmtpConnection, AsyncTokioStream, Certificate, TlsParameters,
+};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::ClientId;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
 
 use crate::error::{Fail, Kind, Result};
 use crate::login::Login;
@@ -17,6 +29,61 @@ use crate::store::{Server, Tls};
 use crate::tls;
 
 const WAIT: Duration = Duration::from_secs(60);
+
+/// Counts what has been handed to the network, for the progress display.
+struct Counted<S> {
+    inner: S,
+    peer: SocketAddr,
+    written: Arc<AtomicUsize>,
+}
+
+impl<S> fmt::Debug for Counted<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Counted")
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let out = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = out {
+            self.written.fetch_add(n, Relaxed);
+        }
+        out
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncTokioStream for Counted<TcpStream> {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.peer)
+    }
+}
+
+impl AsyncTokioStream for Counted<TlsStream<TcpStream>> {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.peer)
+    }
+}
 
 fn fail(host: &str, e: &Error) -> Fail {
     if e.status().is_some() {
@@ -46,37 +113,47 @@ async fn within<T>(
 }
 
 pub async fn connect(server: &Server, login: &Login) -> Result<AsyncSmtpConnection> {
+    Ok(connect_counted(server, login).await?.0)
+}
+
+/// Also returns the number of bytes written so far, which keeps counting.
+pub async fn connect_counted(
+    server: &Server,
+    login: &Login,
+) -> Result<(AsyncSmtpConnection, Arc<AtomicUsize>)> {
     let host = server.host.as_str();
     let broken = |e: Error| Fail::new(Kind::Tls, e.to_string());
-    let mut params = TlsParameters::builder(host.to_owned());
-    for der in tls::extra_roots() {
-        params = params.add_root_certificate(Certificate::from_der(der).map_err(broken)?);
-    }
-    let params = params.build_rustls().map_err(broken)?;
     let hello = ClientId::default();
-    // lettre opens its own connection; this one only finds out which address answers.
-    let at = tls::tcp(host, server.port)
-        .await?
-        .peer_addr()
-        .map_err(|e| Fail::network(host, &e))?;
+    let written = Arc::new(AtomicUsize::new(0));
+    let tcp = tls::tcp(host, server.port).await?;
+    let peer = tcp.peer_addr().map_err(|e| Fail::network(host, &e))?;
     let mut conn = match server.tls {
         Tls::Implicit => {
+            let stream = Box::new(Counted {
+                inner: tls::wrap(host, tcp).await?,
+                peer,
+                written: written.clone(),
+            });
             within(
                 host,
-                AsyncSmtpConnection::connect_tokio1(
-                    at,
-                    Some(tls::CONNECT),
-                    &hello,
-                    Some(params),
-                    None,
-                ),
+                AsyncSmtpConnection::connect_with_transport(stream, &hello),
             )
             .await?
         }
         Tls::Starttls => {
+            let mut params = TlsParameters::builder(host.to_owned());
+            for der in tls::extra_roots() {
+                params = params.add_root_certificate(Certificate::from_der(der).map_err(broken)?);
+            }
+            let params = params.build_rustls().map_err(broken)?;
+            let stream = Box::new(Counted {
+                inner: tcp,
+                peer,
+                written: written.clone(),
+            });
             let mut conn = within(
                 host,
-                AsyncSmtpConnection::connect_tokio1(at, Some(tls::CONNECT), &hello, None, None),
+                AsyncSmtpConnection::connect_with_transport(stream, &hello),
             )
             .await?;
             if !conn.can_starttls() {
@@ -89,13 +166,13 @@ pub async fn connect(server: &Server, login: &Login) -> Result<AsyncSmtpConnecti
                 ));
             }
             within(host, conn.starttls(params, &hello)).await?;
+            assert!(conn.is_encrypted(), "never sign in without encryption");
             conn
         }
     };
-    debug_assert!(conn.is_encrypted());
     // Some profiles describe an outgoing server that takes mail without a sign-in.
     if server.user.is_empty() {
-        return Ok(conn);
+        return Ok((conn, written));
     }
     let who = Credentials::new(server.user.clone(), login.secret().to_owned());
     let how: &[Mechanism] = if login.is_token() {
@@ -105,7 +182,7 @@ pub async fn connect(server: &Server, login: &Login) -> Result<AsyncSmtpConnecti
     };
     match timeout(WAIT, conn.auth(how, &who)).await {
         Err(_) => Err(Fail::timeout(host)),
-        Ok(Ok(_)) => Ok(conn),
+        Ok(Ok(_)) => Ok((conn, written)),
         Ok(Err(e)) if e.is_permanent() => Err(login.refused(host, &reason(&e))),
         // Some servers refuse a token with one more challenge, which lettre does not answer.
         Ok(Err(e)) if e.is_client() && login.is_token() => Err(login.refused(host, "")),
@@ -240,7 +317,6 @@ mod tests {
         let (listener, acceptor) = tls::test_listener().await;
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            drop(listener.accept().await); // the probe
             let (tcp, _) = listener.accept().await.unwrap();
             let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
             s.write_all(b"220 fake\r\n").await.unwrap();
@@ -329,7 +405,6 @@ mod tests {
             let (listener, acceptor) = tls::test_listener().await;
             let port = listener.local_addr().unwrap().port();
             let heard = tokio::spawn(async move {
-                drop(listener.accept().await); // the probe
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
                 s.write_all(b"220 fake\r\n").await.unwrap();
@@ -364,7 +439,6 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let heard = tokio::spawn(async move {
-            drop(listener.accept().await); // the probe
             let (tcp, _) = listener.accept().await.unwrap();
             let mut s = BufReader::new(tcp);
             s.write_all(b"220 plain\r\n").await.unwrap();

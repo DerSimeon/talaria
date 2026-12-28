@@ -390,13 +390,13 @@ pub fn keep_popped(db: &mut Connection, account: i64, uidl: &str, mut m: Fetched
     Ok(tx.commit()?)
 }
 
-/// Moves a sent message from the outbox to the local Sent folder.
-pub fn keep_sent(db: &mut Connection, account: i64, outbox: i64, mut m: Fetched) -> Result<()> {
+/// Puts a sent message into the local Sent folder and lets go of its draft.
+pub fn keep_sent(db: &mut Connection, account: i64, draft: i64, mut m: Fetched) -> Result<()> {
     let tx = db.transaction()?;
     let (folder, uid) = local_folder(&tx, account, Role::Sent)?;
     m.uid = uid;
     insert(&tx, account, folder, &m, None)?;
-    tx.execute("DELETE FROM outbox WHERE id = ?1", [outbox])?;
+    tx.execute("DELETE FROM drafts WHERE id = ?1", [draft])?;
     Ok(tx.commit()?)
 }
 
@@ -518,6 +518,8 @@ pub fn boxes(db: &Connection, account: i64) -> Result<Vec<Box>> {
         })
     })?;
     let mut found: Vec<Box> = rows.collect::<rusqlite::Result<_>>()?;
+    let local = local_drafts(db, account)?;
+    let extra = local.iter().filter(|d| d.2.is_none()).count() as i64;
     let mut out = Vec::new();
     for (key, name) in [
         ("inbox", "Inbox"),
@@ -528,7 +530,10 @@ pub fn boxes(db: &Connection, account: i64) -> Result<Vec<Box>> {
         ("trash", "Trash"),
         ("junk", "Junk"),
     ] {
-        let count = found.iter().filter(|b| b.key == key).map(|b| b.count).sum();
+        let mut count: i64 = found.iter().filter(|b| b.key == key).map(|b| b.count).sum();
+        if key == "drafts" {
+            count += extra;
+        }
         found.retain(|b| b.key != key);
         out.push(Box {
             key: key.into(),
@@ -578,15 +583,36 @@ pub fn list(db: &Connection, account: i64, key: &str) -> Result<List> {
     ))?;
     let mut out = List::default();
     let mut seen = HashSet::new();
+    let local = if key == "drafts" {
+        local_drafts(db, account)?
+    } else {
+        Vec::new()
+    };
+    let replaced: HashSet<i64> = local.iter().filter_map(|d| d.2).collect();
+    let mut local = local.into_iter().peekable();
+    let mut add_local = |out: &mut List, newer_than: i64| {
+        while let Some((id, date, _)) = local.next_if(|d| d.1 >= newer_than) {
+            out.ids.push(-id);
+            out.dates.push(date);
+            out.threads.push(-id);
+        }
+    };
     let mut rows = q.query(params![account, value])?;
     while let Some(r) = rows.next()? {
-        let thread = r.get(2)?;
-        if key == "drafts" || seen.insert(thread) {
-            out.ids.push(r.get(0)?);
-            out.dates.push(r.get(1)?);
-            out.threads.push(thread);
+        let (id, date, thread) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        if key == "drafts" {
+            add_local(&mut out, date);
+            if replaced.contains(&id) {
+                continue;
+            }
+        } else if !seen.insert(thread) {
+            continue;
         }
+        out.ids.push(id);
+        out.dates.push(date);
+        out.threads.push(thread);
     }
+    add_local(&mut out, i64::MIN);
     Ok(out)
 }
 
@@ -705,6 +731,8 @@ pub struct Line {
     pub flagged: bool,
     pub answered: bool,
     pub files: bool,
+    /// Opens in the composer.
+    pub draft: bool,
     /// Messages in the conversation. 1 when single messages are listed.
     pub count: usize,
 }
@@ -712,11 +740,15 @@ pub struct Line {
 /// With `whole`, each line stands for the conversation of its message.
 pub fn rows(db: &Connection, ids: &[i64], whole: bool) -> Result<Vec<Line>> {
     let mut q = db.prepare_cached(
-        "SELECT m.id, m.from_name, m.from_addr, m.to_text, m.subject, m.snippet, m.date, m.seen, m.flagged, m.answered, m.has_files, f.account_id
+        "SELECT m.id, m.from_name, m.from_addr, m.to_text, m.subject, m.snippet, m.date, m.seen, m.flagged, m.answered, m.has_files, f.account_id, coalesce(f.role, '') = 'drafts'
          FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
     )?;
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
+        if id < 0 {
+            out.extend(draft_line(db, -id)?);
+            continue;
+        }
         let line = q.query_row([id], |r| {
             Ok(Line {
                 id: r.get(0)?,
@@ -733,6 +765,7 @@ pub fn rows(db: &Connection, ids: &[i64], whole: bool) -> Result<Vec<Line>> {
                 answered: r.get(9)?,
                 files: r.get(10)?,
                 account: r.get(11)?,
+                draft: r.get(12)?,
                 count: 1,
             })
         });
@@ -831,37 +864,175 @@ pub fn allow_images(db: &Connection, addr: &str) -> Result<()> {
     Ok(())
 }
 
-/// What the composer edits. Kept with the outbox entry so that nothing typed is ever lost.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// What the composer edits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
+    pub id: i64,
     pub account: i64,
     pub to: String,
     pub cc: String,
     pub bcc: String,
     pub subject: String,
+    /// The text of a message without formatting.
     pub body: String,
+    /// Whether `html` counts instead of `body`.
+    pub rich: bool,
+    pub html: String,
     /// The message this one answers.
     pub reply_to: Option<i64>,
+    /// A reply or forward, which has its own default signature.
+    pub answers: bool,
+    pub signature: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct File {
+    pub id: i64,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub inline: bool,
+    /// Copied completely.
+    pub ready: bool,
+}
+
+pub fn millis() -> i64 {
+    let now = std::time::SystemTime::now();
+    let since = now.duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
+fn json(d: &Draft) -> Result<String> {
+    serde_json::to_string(d).map_err(|e| Fail::other(e.to_string()))
+}
+
+pub fn add_draft(db: &Connection, d: &mut Draft, open: bool, replaces: Option<i64>) -> Result<()> {
+    db.execute(
+        "INSERT INTO drafts (account_id, draft, updated, open, dirty, replaces) VALUES (?1, '{}', ?2, ?3, ?4 IS NULL, ?4)",
+        params![d.account, millis(), open, replaces],
+    )?;
+    d.id = db.last_insert_rowid();
+    db.execute(
+        "UPDATE drafts SET draft = ?2 WHERE id = ?1",
+        params![d.id, json(d)?],
+    )?;
+    Ok(())
+}
+
+/// Refuses when the message is on its way, so that nothing sent differs from what is stored.
+pub fn save_draft(db: &Connection, d: &Draft) -> Result<()> {
+    let n = db.execute(
+        "UPDATE drafts SET draft = ?2, account_id = ?3, updated = ?4, dirty = dirty OR draft != ?2
+         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft_id = drafts.id)",
+        params![d.id, json(d)?, d.account, millis()],
+    )?;
+    if n == 0 {
+        return Err(Fail::other("This draft is no longer here."));
+    }
+    Ok(())
+}
+
+pub fn draft(db: &Connection, id: i64) -> Result<Draft> {
+    let text: Option<String> = db
+        .query_row("SELECT draft FROM drafts WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    let text = text.ok_or_else(|| Fail::other("This draft is no longer here."))?;
+    let mut d: Draft = serde_json::from_str(&text).map_err(|e| Fail::other(e.to_string()))?;
+    d.id = id; // drafts from before migration 5 do not know theirs
+    Ok(d)
+}
+
+pub fn files(db: &Connection, draft: i64) -> Result<Vec<File>> {
+    let mut q = db.prepare_cached(
+        "SELECT id, name, mime, size, inline, ready FROM files WHERE draft_id = ?1 ORDER BY id",
+    )?;
+    let rows = q.query_map([draft], |r| {
+        Ok(File {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            mime: r.get(2)?,
+            size: r.get(3)?,
+            inline: r.get(4)?,
+            ready: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A draft in the list of messages. Its id is negative, so that it is never taken for one on a server.
+fn draft_line(db: &Connection, id: i64) -> Result<Option<Line>> {
+    let found = db
+        .prepare_cached(
+            "SELECT d.draft, d.updated, a.id, a.from_name, a.email, EXISTS (SELECT 1 FROM files f WHERE f.draft_id = d.id AND f.inline = 0)
+             FROM drafts d JOIN accounts a ON a.id = d.account_id WHERE d.id = ?1",
+        )?
+        .query_row([id], |r| {
+            let d: Draft = serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
+            let text = if d.rich {
+                crate::compose::to_text(&d.html)
+            } else {
+                d.body
+            };
+            Ok(Line {
+                id: -id,
+                account: r.get(2)?,
+                from: Person {
+                    name: r.get(3)?,
+                    addr: r.get(4)?,
+                },
+                to: d.to,
+                subject: d.subject,
+                snippet: text.split_whitespace().take(40).collect::<Vec<_>>().join(" "),
+                date: r.get::<_, i64>(1)? / 1000,
+                seen: true,
+                flagged: false,
+                answered: false,
+                files: r.get(5)?,
+                draft: true,
+                count: 1,
+            })
+        });
+    Ok(found.optional()?)
+}
+
+/// Drafts that are only on this PC, newest first, and the messages they stand in for.
+fn local_drafts(db: &Connection, account: i64) -> Result<Vec<(i64, i64, Option<i64>)>> {
+    let mut q = db.prepare_cached(
+        "SELECT id, updated / 1000, replaces FROM drafts d WHERE (?1 = 0 OR account_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft_id = d.id) ORDER BY updated DESC",
+    )?;
+    let rows = q.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[derive(Debug, Serialize)]
 pub struct Waiting {
     pub id: i64,
+    pub account: i64,
     pub state: String,
     pub error: String,
-    pub draft: Draft,
+    pub to: String,
+    pub subject: String,
+    /// When it will be sent, in milliseconds.
+    pub due: i64,
 }
 
 pub fn outbox(db: &Connection) -> Result<Vec<Waiting>> {
     let mut q = db.prepare_cached(
-        "SELECT id, state, error, draft FROM outbox WHERE state IN ('failed', 'uncertain') ORDER BY id",
+        "SELECT o.id, d.account_id, o.state, o.error, d.draft, o.due FROM outbox o JOIN drafts d ON d.id = o.draft_id
+         WHERE o.state != 'sent' ORDER BY o.id",
     )?;
     let rows = q.query_map([], |r| {
+        let d: Draft = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
         Ok(Waiting {
             id: r.get(0)?,
-            state: r.get(1)?,
-            error: r.get(2)?,
-            draft: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            account: r.get(1)?,
+            state: r.get(2)?,
+            error: r.get(3)?,
+            to: d.to,
+            subject: d.subject,
+            due: r.get(5)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -869,17 +1040,111 @@ pub fn outbox(db: &Connection) -> Result<Vec<Waiting>> {
 
 pub fn set_outbox(db: &Connection, id: i64, state: &str, error: &str) -> Result<()> {
     db.execute(
-        "UPDATE outbox SET state = ?2, error = ?3 WHERE id = ?1",
+        "UPDATE outbox SET state = ?2, error = ?3, doubt = doubt OR ?2 = 'uncertain' WHERE id = ?1",
         params![id, state, error],
     )?;
     Ok(())
 }
 
+/// Takes an entry for sending. Only one caller can succeed, and none after it was taken back.
+pub fn claim(db: &Connection, id: i64, held: bool) -> Result<bool> {
+    let states = if held {
+        "('held')"
+    } else {
+        "('failed', 'uncertain')"
+    };
+    let n = db.execute(
+        &format!(
+            "UPDATE outbox SET state = 'sending', error = '' WHERE id = ?1 AND state IN {states}"
+        ),
+        [id],
+    )?;
+    Ok(n == 1)
+}
+
+/// Not sent. If an earlier attempt may have arrived, that is still so.
+pub fn outbox_failed(db: &Connection, id: i64, error: &str) -> Result<()> {
+    db.execute(
+        "UPDATE outbox SET state = iif(doubt, 'uncertain', 'failed'), error = ?2 WHERE id = ?1",
+        params![id, error],
+    )?;
+    Ok(())
+}
+
+/// Messages that are still waiting become drafts again. Returns how many.
+pub fn release_held(db: &Connection) -> Result<usize> {
+    Ok(db.execute("DELETE FROM outbox WHERE state = 'held'", [])?)
+}
+
 /// Run once at start: whatever was in flight when Talaria last stopped is not in flight now.
-pub fn recover_outbox(db: &Connection) -> Result<()> {
+/// Returns how many messages went back to being drafts.
+pub fn recover_outbox(db: &Connection) -> Result<usize> {
     db.execute_batch(
-        "UPDATE outbox SET state = 'uncertain', error = 'Talaria stopped while this message was being sent.' WHERE state = 'data';
-         UPDATE outbox SET state = 'failed', error = 'Talaria stopped before this message was sent.' WHERE state = 'sending';",
+        "UPDATE outbox SET state = 'uncertain', doubt = 1, error = 'Talaria stopped while this message was being sent.' WHERE state = 'data';
+         UPDATE outbox SET state = 'uncertain', error = 'Talaria stopped before it was sent again.' WHERE state = 'sending' AND doubt = 1;
+         UPDATE outbox SET state = 'held' WHERE state = 'sending';
+         DELETE FROM files WHERE ready = 0;",
+    )?;
+    release_held(db)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Signature {
+    /// 0 for a new one.
+    pub id: i64,
+    pub account: i64,
+    pub name: String,
+    pub html: String,
+    pub for_new: bool,
+    pub for_reply: bool,
+}
+
+pub fn signatures(db: &Connection) -> Result<Vec<Signature>> {
+    let mut q = db.prepare_cached(
+        "SELECT id, account_id, name, html, for_new, for_reply FROM signatures ORDER BY name COLLATE NOCASE, id",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok(Signature {
+            id: r.get(0)?,
+            account: r.get(1)?,
+            name: r.get(2)?,
+            html: r.get(3)?,
+            for_new: r.get(4)?,
+            for_reply: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn save_signature(db: &mut Connection, s: &Signature) -> Result<i64> {
+    let tx = db.transaction()?;
+    // One default of each kind per account.
+    tx.execute(
+        "UPDATE signatures SET for_new = for_new AND NOT ?2, for_reply = for_reply AND NOT ?3 WHERE account_id = ?1",
+        params![s.account, s.for_new, s.for_reply],
+    )?;
+    let id = (s.id != 0).then_some(s.id);
+    tx.execute(
+        "INSERT INTO signatures (id, account_id, name, html, for_new, for_reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO UPDATE SET name = ?3, html = ?4, for_new = ?5, for_reply = ?6",
+        params![id, s.account, s.name, s.html, s.for_new, s.for_reply],
+    )?;
+    let id = id.unwrap_or_else(|| tx.last_insert_rowid());
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT value FROM settings WHERE key = ?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn set_setting(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
+        params![key, value],
     )?;
     Ok(())
 }
@@ -1006,21 +1271,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list(&db, 1, "inbox").unwrap().dates, [1000]);
-    }
-
-    #[test]
-    fn a_crash_never_leads_to_a_second_send() {
-        let (_dir, db) = db();
-        for state in ["sending", "data", "sent"] {
-            db.execute("INSERT INTO outbox (account_id, state, message_id, draft, raw, created) VALUES (1, ?1, 'm', '{}', x'', 0)", [state]).unwrap();
-        }
-        recover_outbox(&db).unwrap();
-        let states: Vec<_> = outbox(&db).unwrap().into_iter().map(|w| w.state).collect();
-        assert_eq!(
-            states,
-            ["failed", "uncertain"],
-            "nothing is left that would be sent without asking"
-        );
     }
 
     /// Folders of account 1: 1 inbox, 2 sent, 3 trash.

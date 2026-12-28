@@ -15,13 +15,13 @@ test("headings follow the calendar, not 24 hour steps", () => {
 });
 
 test("replies reach the right people", () => {
-  expect(answer("reply", o, 5, me)).toMatchObject({ to: '"Ann A B" <ann@x.test>', cc: "", subject: "Re: Hi", reply_to: 5 });
-  expect(answer("all", o, 5, me).cc).toBe("bob@x.test, cy@x.test");
-  expect(answer("reply", { ...o, reply_to: [p("list@x.test")] }, 5, me).to).toBe("list@x.test");
-  expect(answer("reply", { ...o, from: p("me@x.test"), to: [p("bob@x.test")] }, 5, me).to).toBe("bob@x.test");
-  expect(answer("reply", { ...o, subject: "AW: Hi" }, 5, me).subject).toBe("AW: Hi");
-  expect(answer("reply", o, 5, me).body).toEndWith("> a\n>> b");
-  expect(answer("forward", o, 5, me)).toMatchObject({ to: "", reply_to: null, subject: "Fwd: Hi" });
+  expect(answer("reply", o, 5, me).draft).toMatchObject({ to: '"Ann A B" <ann@x.test>', cc: "", subject: "Re: Hi", reply_to: 5 });
+  expect(answer("all", o, 5, me).draft.cc).toBe("bob@x.test, cy@x.test");
+  expect(answer("reply", { ...o, reply_to: [p("list@x.test")] }, 5, me).draft.to).toBe("list@x.test");
+  expect(answer("reply", { ...o, from: p("me@x.test"), to: [p("bob@x.test")] }, 5, me).draft.to).toBe("bob@x.test");
+  expect(answer("reply", { ...o, subject: "AW: Hi" }, 5, me).draft.subject).toBe("AW: Hi");
+  expect(answer("reply", o, 5, me).quote).toMatchObject({ id: 5, forward: false, intro: expect.stringContaining("Ann \"A\" B wrote:") });
+  expect(answer("forward", o, 5, me).draft).toMatchObject({ to: "", reply_to: null, subject: "Fwd: Hi" });
 });
 
 test("links are found without swallowing punctuation", () => {

@@ -183,7 +183,7 @@ fn html_body(m: &Message<'_>) -> Option<String> {
 }
 
 /// A bare file name that is safe to offer in a save dialog.
-fn file_name(name: Option<&str>) -> String {
+pub fn file_name(name: Option<&str>) -> String {
     let name = plain(name.unwrap_or_default());
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = last
@@ -332,6 +332,95 @@ pub fn origin(raw: &[u8]) -> Option<Origin> {
                 .or_else(|| m.in_reply_to())
                 .map(|l| l.iter().map(str::to_owned).collect())
                 .unwrap_or_default(),
+        })
+    })
+    .flatten()
+}
+
+/// A draft found on the server, taken apart so that it can be edited.
+pub struct Reopened {
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub text: String,
+    /// As it came. Not clean.
+    pub html: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub parts: Vec<Carried>,
+}
+
+/// A file or picture carried over from one message into another.
+pub struct Carried {
+    pub name: String,
+    pub mime: String,
+    /// Set for pictures the HTML refers to.
+    pub cid: Option<String>,
+    pub data: Vec<u8>,
+}
+
+fn kind(p: &MessagePart<'_>) -> String {
+    p.content_type().map_or_else(
+        || "application/octet-stream".into(),
+        |t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or("octet-stream")).to_ascii_lowercase(),
+    )
+}
+
+/// The parts besides the text: pictures inside it and attached files.
+pub fn carried(raw: &[u8]) -> Vec<Carried> {
+    guarded(|| {
+        let m = parse(raw)?;
+        let html = html_body(&m).unwrap_or_default();
+        let parts = m.attachments().map(|p| {
+            let cid = p
+                .content_id()
+                .map(|c| c.trim_matches(['<', '>']).to_owned())
+                .filter(|c| kind(&p).starts_with("image/") && html.contains(&format!("cid:{c}")));
+            Carried {
+                name: file_name(p.attachment_name()),
+                mime: kind(&p),
+                cid,
+                data: p.decoded().into_owned(),
+            }
+        });
+        Some(parts.collect())
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The HTML version as it came. Not clean.
+pub fn html_of(raw: &[u8]) -> Option<String> {
+    guarded(|| html_body(&parse(raw)?)).flatten()
+}
+
+pub fn reopen(raw: &[u8]) -> Option<Reopened> {
+    guarded(|| {
+        let m = parse(raw)?;
+        let line = |list| {
+            people(list)
+                .iter()
+                .map(|p| {
+                    if p.name.is_empty() {
+                        p.addr.clone()
+                    } else {
+                        format!("\"{}\" <{}>", p.name.replace(['"', '\\'], ""), p.addr)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Some(Reopened {
+            to: line(m.to()),
+            cc: line(m.cc()),
+            bcc: line(m.bcc()),
+            subject: plain(m.subject().unwrap_or_default()),
+            text: text_of(&m).replace("\r\n", "\n"),
+            html: html_body(&m),
+            in_reply_to: m
+                .in_reply_to()
+                .and_then(|l| l.iter().next().map(str::to_owned)),
+            parts: carried(raw),
         })
     })
     .flatten()

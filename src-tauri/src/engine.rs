@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use mail_builder::MessageBuilder;
-use mail_builder::headers::address::Address as Header;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -17,7 +16,7 @@ use crate::imap::{self, Conn, Mark};
 use crate::login::{Keys, Login};
 use crate::message::{self, Origin, View};
 use crate::oauth::{self, Access};
-use crate::store::{self, Draft, Protocol, Role, Server, Settings, StoredFolder};
+use crate::store::{self, Protocol, Role, Server, Settings, StoredFolder};
 use crate::{creds, pop3, smtp};
 
 /// Larger messages are listed by their headers and downloaded when opened.
@@ -37,6 +36,23 @@ pub enum Event {
         status: Status,
     },
     Outbox,
+    /// A message has been accepted by its server.
+    Sent {
+        account: i64,
+    },
+    /// How much of a message has been handed over, from 0 to 1.
+    Progress {
+        id: i64,
+        part: f32,
+    },
+    /// The files of a draft changed.
+    Files {
+        draft: i64,
+    },
+    Attaching {
+        file: i64,
+        part: f32,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -85,6 +101,10 @@ struct Live {
 }
 
 pub struct Engine {
+    /// Where the content of attached files is.
+    files: PathBuf,
+    /// Messages that went from the outbox back to the drafts when Talaria started.
+    restored: AtomicUsize,
     db: Mutex<Connection>,
     reader: Mutex<Connection>,
     live: Mutex<HashMap<i64, Arc<Live>>>,
@@ -138,13 +158,19 @@ impl Engine {
         emit: impl Fn(Event) + Send + Sync + 'static,
     ) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error>> {
         let db = crate::db::open(path)?;
-        store::recover_outbox(&db).map_err(|f| f.message)?;
-        Ok(Arc::new(Engine {
+        let restored = store::recover_outbox(&db).map_err(|f| f.message)?;
+        let files = path.with_file_name("files");
+        std::fs::create_dir_all(&files)?;
+        let me = Arc::new(Engine {
+            files,
+            restored: AtomicUsize::new(restored),
             db: Mutex::new(db),
             reader: Mutex::new(crate::db::open_reader(path)?),
             live: Mutex::default(),
             emit: Box::new(emit),
-        }))
+        });
+        me.sweep_files();
+        Ok(me)
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
@@ -335,6 +361,7 @@ impl Engine {
         }
         self.db()
             .execute("DELETE FROM accounts WHERE id = ?1", [account])?;
+        self.sweep_files();
         lock(&self.live).remove(&account);
         self.changed(account);
         Ok(())
@@ -453,7 +480,8 @@ impl Engine {
         for f in &folders {
             self.sync_folder(account, live, conn, f, false).await?;
         }
-        self.file_sent(account).await
+        self.file_sent(account).await?;
+        self.file_drafts(account).await
     }
 
     /// Downloads what was never downloaded before. On the server a message is deleted only after it
@@ -686,6 +714,13 @@ impl Engine {
     pub async fn act(self: &Arc<Self>, ids: &[i64], action: Action, whole: bool) -> Result<()> {
         let mut all = Vec::new();
         for &id in ids {
+            // A draft that is only on this PC.
+            if id < 0 {
+                if matches!(action, Action::Trash | Action::Erase) {
+                    self.discard(-id).await?;
+                }
+                continue;
+            }
             if !whole || matches!(action, Action::Unread | Action::Star) {
                 all.push(id);
                 continue;
@@ -834,260 +869,15 @@ impl Engine {
         message::origin(&self.raw(id).await?)
             .ok_or_else(|| Fail::other("This message is damaged and cannot be answered."))
     }
-
-    // ---- sending
-
-    /// Returns once the server has accepted the message. On any error other than Uncertain the
-    /// message was not sent and the caller still has the draft.
-    pub async fn send(self: &Arc<Self>, draft: Draft) -> Result<()> {
-        let a = store::account(&self.db(), draft.account)?;
-        let origin = match draft.reply_to {
-            Some(id) => self.origin(id).await.ok(),
-            None => None,
-        };
-        let domain = a.settings.email.rsplit('@').next().unwrap_or("localhost");
-        let message_id = format!("{}@{domain}", random());
-        let raw = build(&a.settings, &draft, origin.as_ref(), &message_id)?;
-        let id = {
-            let db = self.db();
-            db.execute(
-                "INSERT INTO outbox (account_id, state, message_id, draft, raw, created) VALUES (?1, 'sending', ?2, ?3, ?4, ?5)",
-                params![draft.account, message_id, serde_json::to_string(&draft).map_err(|e| Fail::other(e.to_string()))?, raw, store::now()],
-            )?;
-            db.last_insert_rowid()
-        };
-        let sent = self.transmit(id, &draft, &raw).await;
-        if let Err(f) = &sent
-            && f.kind != Kind::Uncertain
-        {
-            self.db()
-                .execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-        }
-        sent
-    }
-
-    /// Sends an entry of the outbox again, because the user said so.
-    pub async fn resend(self: &Arc<Self>, id: i64) -> Result<()> {
-        let (draft, raw) = {
-            let db = self.db();
-            let taken = db.execute(
-                "UPDATE outbox SET state = 'sending', error = '' WHERE id = ?1 AND state IN ('failed', 'uncertain')",
-                [id],
-            )?;
-            if taken == 0 {
-                return Err(Fail::other("This message is already being sent."));
-            }
-            db.query_row("SELECT draft, raw FROM outbox WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?
-        };
-        let draft: Draft = serde_json::from_str(&draft).map_err(|e| Fail::other(e.to_string()))?;
-        let sent = self.transmit(id, &draft, &raw).await;
-        if let Err(f) = &sent
-            && f.kind != Kind::Uncertain
-        {
-            store::set_outbox(&self.db(), id, "failed", &f.message)?;
-        }
-        (self.emit)(Event::Outbox);
-        sent
-    }
-
-    /// Removes an entry and returns its draft.
-    pub fn take_back(&self, id: i64) -> Result<Draft> {
-        let db = self.db();
-        let draft: String = db
-            .query_row(
-                "DELETE FROM outbox WHERE id = ?1 AND state IN ('failed', 'uncertain') RETURNING draft",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| Fail::other("This message is already being sent."))?;
-        drop(db);
-        (self.emit)(Event::Outbox);
-        serde_json::from_str(&draft).map_err(|e| Fail::other(e.to_string()))
-    }
-
-    async fn transmit(self: &Arc<Self>, id: i64, draft: &Draft, raw: &[u8]) -> Result<()> {
-        let (s, mut login) = {
-            let (s, _, out) = self.login(draft.account, false).await?;
-            (s, out)
-        };
-        let from = smtp::address(&s.email)?;
-        let mut to = Vec::new();
-        for line in [&draft.to, &draft.cc, &draft.bcc] {
-            for (_, address) in smtp::addresses(line)? {
-                if !to.contains(&address) {
-                    to.push(address);
-                }
-            }
-        }
-        if to.is_empty() {
-            return Err(Fail::other("Add at least one recipient."));
-        }
-        let mut conn = match smtp::connect(&s.outgoing, &login).await {
-            Err(f) if f.kind == Kind::Auth && login.is_token() => {
-                login = self.login(draft.account, true).await?.2;
-                smtp::connect(&s.outgoing, &login).await?
-            }
-            r => r?,
-        };
-        let sent = smtp::deliver(&mut conn, &s.outgoing.host, &from, &to, raw, || {
-            store::set_outbox(&self.db(), id, "data", "")
-        })
-        .await;
-        match sent {
-            Ok(()) => {
-                store::set_outbox(&self.db(), id, "sent", "")?;
-                let (me, draft) = (self.clone(), draft.clone());
-                tokio::spawn(async move {
-                    let _ = conn.quit().await;
-                    // Sync tries this again if it fails.
-                    let _ = me.file_sent(draft.account).await;
-                    if let Some(id) = draft.reply_to {
-                        let _ = me.mark_answered(id).await;
-                    }
-                });
-                Ok(())
-            }
-            Err(f) => {
-                if f.kind == Kind::Uncertain {
-                    store::set_outbox(&self.db(), id, "uncertain", &f.message)?;
-                    (self.emit)(Event::Outbox);
-                }
-                Err(f)
-            }
-        }
-    }
-
-    async fn mark_answered(&self, id: i64) -> Result<()> {
-        let Some(p) = store::places(&self.db(), &[id])?.pop() else {
-            return Ok(());
-        };
-        if !self.is_pop(p.account)? {
-            let live = self.live(p.account);
-            let mut slot = live.ops.lock().await;
-            let conn = self.ready(p.account, &mut slot).await?;
-            conn.open(&p.folder.path).await?;
-            conn.store(&p.uids, "\\Answered", true).await?;
-        }
-        store::set_flag(&mut self.db(), &p.ids, "answered", true)?;
-        self.changed(p.account);
-        Ok(())
-    }
-
-    /// Puts accepted messages into the Sent folder and clears them from the outbox.
-    async fn file_sent(&self, account: i64) -> Result<()> {
-        let live = self.live(account);
-        let mut slot = live.ops.lock().await;
-        let waiting: Vec<(i64, String, String, Vec<u8>)> = {
-            let db = self.db();
-            let mut q = db.prepare_cached("SELECT id, message_id, draft, raw FROM outbox WHERE account_id = ?1 AND state = 'sent'")?;
-            let rows = q.query_map([account], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        if waiting.is_empty() {
-            return Ok(());
-        }
-        if self.is_pop(account)? {
-            for (id, _, draft, raw) in waiting {
-                let draft: Draft = serde_json::from_str(&draft).unwrap_or_default();
-                let seen = imap::Flags {
-                    seen: true,
-                    ..imap::Flags::default()
-                };
-                let copy = imap::Fetched::new(0, seen, store::now(), with_bcc(&draft, &raw));
-                store::keep_sent(&mut self.db(), account, id, copy)?;
-            }
-            self.changed(account);
-            return Ok(());
-        }
-        let saved_by_server =
-            files_sent_mail(&store::account(&self.db(), account)?.settings.outgoing);
-        let done = async {
-            let conn = self.ready(account, &mut slot).await?;
-            let f = self.folder_for(account, conn, Role::Sent).await?;
-            for (id, message_id, draft, raw) in waiting {
-                if !saved_by_server {
-                    let draft: Draft = serde_json::from_str(&draft).unwrap_or_default();
-                    conn.save_sent(&f.path, &message_id, &with_bcc(&draft, &raw))
-                        .await?;
-                }
-                self.db()
-                    .execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-            }
-            self.pull(account, &f, &mut slot).await
-        }
-        .await;
-        if done.is_err() {
-            *slot = None;
-        }
-        done
-    }
-}
-
-fn build(s: &Settings, d: &Draft, origin: Option<&Origin>, message_id: &str) -> Result<Vec<u8>> {
-    let list = |line: &str| -> Result<Header<'static>> {
-        let all = smtp::addresses(line)?.into_iter().map(|(name, addr)| {
-            Header::new_address((!name.is_empty()).then_some(name), addr.to_string())
-        });
-        Ok(Header::new_list(all.collect()))
-    };
-    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name = one_line(&s.from_name);
-    let mut m = MessageBuilder::new()
-        // Set here because the default would contain this PC's name.
-        .message_id(message_id.to_owned())
-        .date(store::now())
-        .from(Header::new_address(
-            (!name.is_empty()).then_some(name),
-            s.email.clone(),
-        ))
-        .subject(one_line(&d.subject))
-        .text_body(d.body.replace("\r\n", "\n").replace('\n', "\r\n"));
-    if !d.to.trim().is_empty() {
-        m = m.to(list(&d.to)?);
-    }
-    if !d.cc.trim().is_empty() {
-        m = m.cc(list(&d.cc)?);
-    }
-    smtp::addresses(&d.bcc)?;
-    if let Some(o) = origin
-        && let Some(id) = &o.message_id
-    {
-        // Long threads keep their first message and the most recent ones.
-        let mut refs: Vec<String> = o.references.iter().filter(|r| *r != id).cloned().collect();
-        if refs.len() > 20 {
-            refs.drain(1..refs.len() - 19);
-        }
-        refs.push(id.clone());
-        m = m.in_reply_to(id.clone()).references(refs);
-    }
-    m.write_to_vec()
-        .map_err(|e| Fail::other(format!("The message could not be put together: {e}")))
-}
-
-/// Recipients in BCC are left out of what is sent, and noted only in the user's own copy.
-fn with_bcc(d: &Draft, raw: &[u8]) -> Vec<u8> {
-    let bcc: Vec<String> = smtp::addresses(&d.bcc)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(_, a)| a.to_string())
-        .collect();
-    let mut out = Vec::new();
-    if !bcc.is_empty() {
-        out.extend_from_slice(format!("Bcc: {}\r\n", bcc.join(",\r\n ")).as_bytes());
-    }
-    out.extend_from_slice(raw);
-    out
 }
 
 /// 5 s, 10 s, 20 s and so on, up to 5 minutes.
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs((5 << failures.min(6)).min(300))
 }
+
+mod outgoing;
+pub use outgoing::{FileView, Left, Quit, QuoteOf, Writing};
 
 #[cfg(all(test, windows))]
 #[path = "engine_tests.rs"]

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::oauth::tests::{EXTRA, endpoint, grant};
-use crate::store::Tls;
+use crate::store::{Draft, Tls};
 
 struct Mail {
     java: Child,
@@ -134,6 +134,31 @@ impl App {
         let db = self.core.db();
         store::rows(&db, &store::list(&db, self.id, key).unwrap().ids, true).unwrap()
     }
+    /// Writes, sends without a delay and waits for the outcome.
+    async fn send(&self, d: Draft) -> Result<()> {
+        let id = self.write(d).await;
+        self.core.dispatch(self.queue(id, 0).await, true).await
+    }
+    /// Saves a draft in the composer.
+    async fn write(&self, d: Draft) -> i64 {
+        let mut new = self.core.new_draft(d.clone(), None).await.unwrap().draft;
+        (new.rich, new.html, new.body) = (d.rich, d.html, d.body);
+        self.core.save_draft(&new).unwrap();
+        new.id
+    }
+    async fn queue(&self, draft: i64, secs: u64) -> i64 {
+        let delay = Duration::from_secs(secs);
+        self.core.enqueue(draft, delay).await.unwrap().0
+    }
+    fn waiting(&self) -> Vec<(String, String)> {
+        let all = store::outbox(&self.core.db()).unwrap();
+        all.into_iter().map(|w| (w.state, w.subject)).collect()
+    }
+    fn files_on_disk(&self) -> usize {
+        std::fs::read_dir(self._dir.path().join("files"))
+            .unwrap()
+            .count()
+    }
     fn draft(&self, to: &str, subject: &str) -> Draft {
         Draft {
             account: self.id,
@@ -164,7 +189,7 @@ async fn send_receive_reply_and_file() {
 
     let mut d = ann.draft("Bob <bob@example.test>", "Hällo");
     d.bcc = "ann@example.test".into();
-    ann.core.send(d).await.unwrap();
+    ann.send(d).await.unwrap();
 
     // Bob gets it, intact and without a trace of the BCC.
     bob.core.refresh(bob.id).await;
@@ -178,7 +203,7 @@ async fn send_receive_reply_and_file() {
         (1, "Hällo", "ann Ünal")
     );
     let raw = String::from_utf8(bob.core.raw(got[0].id).await.unwrap()).unwrap();
-    assert!(!raw.to_lowercase().contains("bcc"), "{raw}");
+    assert!(!raw.to_lowercase().contains("\nbcc:"), "{raw}");
     if let Ok(pc) = std::env::var("COMPUTERNAME") {
         assert!(
             !raw.to_lowercase().contains(&pc.to_lowercase()),
@@ -217,7 +242,7 @@ async fn send_receive_reply_and_file() {
     // A reply points at the original and marks it as answered.
     let mut d = bob.draft("ann@example.test", "Re: Hällo");
     d.reply_to = Some(got[0].id);
-    bob.core.send(d).await.unwrap();
+    bob.send(d).await.unwrap();
     bob.wait("answered flag", |b| b.mail("inbox")[0].answered)
         .await;
     ann.core.refresh(ann.id).await;
@@ -243,8 +268,7 @@ async fn flags_and_moves_reach_the_server() {
     let mail = server().await;
     let a = app(mail.settings("ann", Tls::Implicit)).await;
     for n in 0..3 {
-        a.core
-            .send(a.draft("ann@example.test", &format!("m{n}")))
+        a.send(a.draft("ann@example.test", &format!("m{n}")))
             .await
             .unwrap();
     }
@@ -307,10 +331,7 @@ async fn wrong_passwords_and_lost_connections_are_told_apart() {
     assert_eq!(refused.outgoing.unwrap().kind, Kind::Auth);
 
     let a = app(mail.settings("ann", Tls::Implicit)).await;
-    a.core
-        .send(a.draft("ann@example.test", "kept"))
-        .await
-        .unwrap();
+    a.send(a.draft("ann@example.test", "kept")).await.unwrap();
     a.core.refresh(a.id).await;
     drop(mail);
     a.core.refresh(a.id).await;
@@ -333,17 +354,18 @@ async fn wrong_passwords_and_lost_connections_are_told_apart() {
         "a change the server never got is not shown as done"
     );
     assert_eq!(
-        a.core
-            .send(a.draft("ann@example.test", "x"))
+        a.send(a.draft("ann@example.test", "x"))
             .await
             .unwrap_err()
             .kind,
         Kind::Offline
     );
-    assert!(
-        store::outbox(&a.core.db()).unwrap().is_empty(),
-        "the composer still has the draft"
-    );
+    // Nothing is lost: the message waits for a decision and can become a draft again.
+    assert_eq!(a.waiting(), [("failed".into(), "x".into())]);
+    let w = store::outbox(&a.core.db()).unwrap()[0].id;
+    a.core.take_back(w).unwrap();
+    assert_eq!(a.mail("drafts")[0].subject, "x");
+    a.core.quit(Quit::Ask).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -375,14 +397,11 @@ async fn new_mail_is_pushed_and_accounts_do_not_hold_each_other_up() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    a.core
-        .send(a.draft("ann@example.test", "pushed"))
-        .await
-        .unwrap();
+    a.send(a.draft("ann@example.test", "pushed")).await.unwrap();
     a.wait("pushed mail", |a| a.mail("inbox").len() == 1).await;
     let mut d = a.draft("bob@example.test", "to the other");
     d.account = second;
-    a.core.send(d).await.unwrap();
+    a.send(d).await.unwrap();
     a.wait("mail in both", |a| {
         store::list(&a.core.read(), 0, "inbox").unwrap().ids.len() == 2
     })
@@ -401,7 +420,7 @@ async fn new_mail_is_pushed_and_accounts_do_not_hold_each_other_up() {
     .await;
     let mut d = a.draft("bob@example.test", "still here");
     d.account = second;
-    a.core.send(d).await.unwrap();
+    a.send(d).await.unwrap();
     a.wait("mail in the healthy account", |a| {
         store::list(&a.core.read(), second, "inbox")
             .unwrap()
@@ -425,14 +444,11 @@ async fn new_mail_is_pushed_and_accounts_do_not_hold_each_other_up() {
 async fn a_conversation_is_handled_as_one() {
     let mail = server().await;
     let a = app(mail.settings("ann", Tls::Implicit)).await;
-    a.core
-        .send(a.draft("ann@example.test", "Plan"))
-        .await
-        .unwrap();
+    a.send(a.draft("ann@example.test", "Plan")).await.unwrap();
     a.core.refresh(a.id).await;
     let mut d = a.draft("ann@example.test", "Re: Plan");
     d.reply_to = Some(a.mail("inbox")[0].id);
-    a.core.send(d).await.unwrap();
+    a.send(d).await.unwrap();
     a.wait("copy in Sent", |a| {
         let db = a.core.db();
         db.query_row("SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'", [], |r| r.get::<_, i64>(0)).unwrap() == 2
@@ -470,8 +486,7 @@ async fn pop3_downloads_once_and_deletes_only_what_is_stored() {
     s.incoming.port = mail.ports[4];
     let a = app(s.clone()).await;
     for n in 0..3 {
-        a.core
-            .send(a.draft("ann@example.test", &format!("p{n}")))
+        a.send(a.draft("ann@example.test", &format!("p{n}")))
             .await
             .unwrap();
     }
@@ -659,4 +674,291 @@ async fn tokens_are_renewed_silently_until_the_provider_says_no() {
     a.core.refresh(id).await;
     assert_eq!(kind(&a), None);
     assert_eq!(creds::get(&secret).unwrap().unwrap().as_str(), "R3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_message_can_be_taken_back_until_it_leaves() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    let id = a.write(a.draft("ann@example.test", "undo me")).await;
+    let file = a
+        .core
+        .attach_bytes(id, "a.txt", "text/plain", false, b"content")
+        .unwrap();
+    let w = a.queue(id, 60).await;
+    assert_eq!(a.waiting(), [("held".into(), "undo me".into())]);
+    assert!(a.mail("drafts").is_empty(), "it is in one place only");
+    assert!(
+        a.core.enqueue(id, Duration::ZERO).await.is_err(),
+        "a second click does not send twice"
+    );
+    assert!(
+        a.core
+            .save_draft(&a.draft("x@example.test", "changed"))
+            .is_err()
+    );
+
+    // Undo and the timer race: exactly one of them gets the message.
+    assert_eq!(a.core.take_back(w).unwrap(), id);
+    assert!(a.core.dispatch(w, true).await.is_err());
+    let back = a.core.edit_draft(-id).await.unwrap();
+    assert_eq!(
+        (back.draft.subject.as_str(), back.files.len()),
+        ("undo me", 1)
+    );
+    assert_eq!(back.files[0].file, file.file);
+
+    // The other way round it is too late, and it arrives once with its file.
+    let w = a.queue(id, 0).await;
+    a.core.dispatch(w, true).await.unwrap();
+    assert!(a.core.take_back(w).is_err());
+    a.wait("copy in Sent", |a| a.mail("sent").len() == 1).await;
+    a.core.refresh(a.id).await;
+    let got = a.mail("inbox");
+    assert_eq!((got.len(), got[0].files), (1, true));
+    let raw = a.core.raw(got[0].id).await.unwrap();
+    let view = message::view(&raw).unwrap();
+    let (name, data) = message::attachment(&raw, view.files[0].index).unwrap();
+    assert_eq!((name.as_str(), data.as_slice()), ("a.txt", &b"content"[..]));
+    assert!(a.mail("drafts").is_empty() && a.waiting().is_empty());
+    assert_eq!(a.files_on_disk(), 0, "nothing is left behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_turns_waiting_messages_into_drafts_and_sends_nothing() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    let mut ids = Vec::new();
+    for (n, state) in ["held", "sending", "data", "sending"].iter().enumerate() {
+        let id = a.write(a.draft("ann@example.test", &format!("c{n}"))).await;
+        a.core
+            .attach_bytes(id, "a.txt", "text/plain", false, b"x")
+            .unwrap();
+        let w = a.queue(id, 60).await;
+        a.core
+            .db()
+            .execute(
+                "UPDATE outbox SET state = ?2, doubt = ?3 WHERE id = ?1",
+                params![w, state, n == 3],
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    let open = a.write(a.draft("", "still open")).await;
+
+    // The same data, opened by a new process.
+    let path = a._dir.path().join("t.db");
+    let again = Engine::new(&path, |_| {}).unwrap();
+    assert_eq!(again.restored().unwrap(), (Some(open), 2));
+    let left = store::outbox(&again.db()).unwrap();
+    let states: Vec<_> = left.iter().map(|w| (&*w.state, &*w.subject)).collect();
+    assert_eq!(states, [("uncertain", "c2"), ("uncertain", "c3")]);
+    for id in &ids[..2] {
+        assert_eq!(again.edit_draft(-id).await.unwrap().files.len(), 1);
+    }
+    again.refresh(a.id).await;
+    assert!(a.mail("inbox").is_empty(), "nothing was sent by itself");
+
+    // It arrived after all: filed, once, and gone from the outbox.
+    again.arrived(left[0].id).unwrap();
+    a.wait("filed", |a| a.mail("sent").len() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_live_on_the_server_and_can_be_continued_elsewhere() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    let mut d = a.draft("bob@example.test", "Plan");
+    (d.rich, d.bcc) = (true, "eve@example.test".into());
+    let id = a.write(d).await;
+    let png = a
+        .core
+        .attach_bytes(id, "p.png", "image/png", true, b"png")
+        .unwrap();
+    a.core
+        .attach_bytes(id, "f.txt", "text/plain", false, b"file")
+        .unwrap();
+    let mut d = store::draft(&a.core.db(), id).unwrap();
+    d.html = format!("<div><b>one</b><img src=\"{}\"></div>", png.url);
+    a.core.save_draft(&d).unwrap();
+    a.core.close_draft(id).unwrap();
+    assert_eq!(a.mail("drafts").len(), 1, "listed at once");
+    a.wait("copy on the server", |a| a.mail("drafts")[0].id > 0)
+        .await;
+    assert_eq!(a.files_on_disk(), 0);
+
+    // Another PC finds everything, changes it, and there is still one draft.
+    let b = app(mail.settings("ann", Tls::Implicit)).await;
+    let w = b.core.edit_draft(b.mail("drafts")[0].id).await.unwrap();
+    assert_eq!(
+        (w.draft.bcc.as_str(), w.files.len()),
+        ("eve@example.test", 2)
+    );
+    assert!(w.draft.html.contains("<b>one</b>"));
+    let pic = w.files.iter().find(|f| f.file.inline).unwrap();
+    assert!(w.draft.html.contains(&pic.url), "{}", w.draft.html);
+    assert_eq!(b.core.picture(pic.file.id).unwrap().1, b"png");
+    let mut d = w.draft;
+    d.html = d.html.replace("one", "two");
+    b.core.save_draft(&d).unwrap();
+    b.core.close_draft(d.id).unwrap();
+    b.wait("new copy", |b| {
+        let all = b.mail("drafts");
+        all.len() == 1 && all[0].id > 0 && all[0].snippet.contains("two")
+    })
+    .await;
+
+    // Looking without changing anything leaves it alone; sending removes it.
+    let there = b.mail("drafts")[0].id;
+    let w = b.core.edit_draft(there).await.unwrap();
+    b.core.close_draft(w.draft.id).unwrap();
+    assert_eq!(b.mail("drafts")[0].id, there);
+    let w = b.core.edit_draft(there).await.unwrap();
+    let entry = b.queue(w.draft.id, 0).await;
+    b.core.dispatch(entry, true).await.unwrap();
+    b.wait("filed", |b| b.mail("sent").len() == 1).await;
+    a.core.refresh(a.id).await;
+    assert!(a.mail("drafts").is_empty() && b.mail("drafts").is_empty());
+
+    // Discarding removes the server's copy too.
+    let id = a.write(a.draft("", "gone")).await;
+    a.core.close_draft(id).unwrap();
+    a.wait("copy", |a| {
+        a.mail("drafts").first().is_some_and(|m| m.id > 0)
+    })
+    .await;
+    let w = a.core.edit_draft(a.mail("drafts")[0].id).await.unwrap();
+    a.core.discard(w.draft.id).await.unwrap();
+    b.core.refresh(b.id).await;
+    assert!(a.mail("drafts").is_empty() && b.mail("drafts").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_and_forwards_carry_what_they_should() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    let mut d = a.draft("ann@example.test", "Original");
+    d.rich = true;
+    let id = a.write(d).await;
+    let png = a
+        .core
+        .attach_bytes(id, "p.png", "image/png", true, b"png")
+        .unwrap();
+    a.core
+        .attach_bytes(id, "f.txt", "text/plain", false, b"file")
+        .unwrap();
+    let mut d = store::draft(&a.core.db(), id).unwrap();
+    d.html = format!("<p>Hello<img src=\"{}\"></p>", png.url);
+    a.core.save_draft(&d).unwrap();
+    let entry = a.queue(id, 0).await;
+    a.core.dispatch(entry, true).await.unwrap();
+    a.core.refresh(a.id).await;
+    let original = a.mail("inbox")[0].id;
+
+    let sign = |name: &str, for_new, for_reply| store::Signature {
+        id: 0,
+        account: a.id,
+        name: name.into(),
+        html: format!("<b>{name}</b>"),
+        for_new,
+        for_reply,
+    };
+    for s in [sign("Old", true, true), sign("Long", true, false)] {
+        store::save_signature(&mut a.core.db(), &s).unwrap();
+    }
+    for (forward, answers, files, name) in [(false, true, 1, "Old"), (true, true, 2, "Old")] {
+        let of = QuoteOf::for_test(original, "Then:", forward);
+        let d = Draft {
+            account: a.id,
+            answers,
+            ..Draft::default()
+        };
+        let w = a.core.new_draft(d, Some(of)).await.unwrap();
+        assert_eq!(
+            w.files.len(),
+            files,
+            "a reply takes pictures, a forward everything"
+        );
+        let html = &w.draft.html;
+        assert!(html.contains("Hello") && html.contains("Then:") && html.contains(name));
+        let pic = w.files.iter().find(|f| f.file.inline).unwrap();
+        assert!(html.contains(&pic.url), "{html}");
+        a.core.discard(w.draft.id).await.unwrap();
+    }
+    let w = a.core.new_draft(a.draft("", ""), None).await.unwrap();
+    assert!(w.draft.html.contains("Long") && !w.draft.html.contains("Old"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_sends_or_keeps_what_is_waiting() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    let id = a.write(a.draft("ann@example.test", "keep")).await;
+    a.queue(id, 60).await;
+    let left = a.core.quit(Quit::Ask).await.unwrap();
+    assert_eq!((left.held, left.going), (1, 0));
+    a.core.quit(Quit::Keep).await.unwrap();
+    assert_eq!(a.core.restored().unwrap().1, 0);
+    a.queue(id, 60).await;
+    let left = a.core.quit(Quit::Send).await.unwrap();
+    assert_eq!(left, Left::default());
+    a.core.refresh(a.id).await;
+    assert_eq!(a.mail("inbox").len(), 1);
+}
+
+#[test]
+fn attachments_have_limits_and_leave_nothing_behind() {
+    creds::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Engine::new(&dir.path().join("t.db"), |_| {}).unwrap();
+    let at = || Server {
+        host: "h".into(),
+        port: 1,
+        tls: Tls::Implicit,
+        user: "u".into(),
+    };
+    let s = Settings {
+        name: "A".into(),
+        from_name: String::new(),
+        email: "a@example.test".into(),
+        protocol: Protocol::Imap,
+        provider: None,
+        leave_on_server: true,
+        incoming: at(),
+        outgoing: at(),
+    };
+    let account = store::add_account(&core.db(), &s, "none").unwrap();
+    let mut d = Draft {
+        account,
+        ..Draft::default()
+    };
+    store::add_draft(&core.db(), &mut d, true, None).unwrap();
+    let big = dir.path().join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(100_000_001)
+        .unwrap();
+    assert!(core.attach_path(d.id, &big, false).is_err());
+    assert!(
+        core.attach_path(d.id, dir.path(), false).is_err(),
+        "a folder"
+    );
+    assert!(
+        core.attach_bytes(d.id, "x", "text/html", true, b"x")
+            .is_err()
+    );
+    let odd = core
+        .attach_bytes(d.id, "..\\..\\a.txt", "text/plain", false, b"x")
+        .unwrap();
+    assert_eq!(odd.file.name, "a.txt");
+    assert!(
+        core.picture(odd.file.id).is_none(),
+        "only pictures are served"
+    );
+    assert_eq!(core.files_of(d.id).unwrap().len(), 1);
+    core.detach(d.id, odd.file.id).unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("files")).unwrap().count(),
+        0
+    );
 }

@@ -1,6 +1,7 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod compose;
 mod creds;
 mod db;
 mod detect;
@@ -16,15 +17,18 @@ mod smtp;
 mod store;
 mod tls;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use engine::{Action, Engine, Refused, Status};
+use engine::{Action, Engine, FileView, Left, Quit, QuoteOf, Refused, Status, Writing};
 use error::{Fail, Result};
 use login::Keys;
 use oauth::Tokens;
 use profile::{Preview, Profile};
 use serde::Serialize;
-use store::{Box as MailBox, Draft, Line, List, Settings, Waiting};
+use store::{Box as MailBox, Draft, Line, List, Settings, Signature, Waiting};
 use tauri::http::{Request, Response};
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -353,23 +357,38 @@ fn dropped(app: &AppHandle, event: &DragDropEvent) {
         };
         paths.iter().find(is).cloned()
     };
+    let core = app.state::<Arc<Engine>>().inner().clone();
+    let over = |what: &str| drop(app.emit("over", what));
     match event {
-        DragDropEvent::Enter { paths, .. } => {
-            let _ = app.emit("profile-over", profile(paths).is_some());
-        }
+        DragDropEvent::Enter { paths, .. } => over(if core.open_draft().is_some() {
+            "files"
+        } else if profile(paths).is_some() {
+            "profile"
+        } else {
+            ""
+        }),
         DragDropEvent::Drop { paths, .. } => {
-            let _ = app.emit("profile-over", false);
+            over("");
+            if let Some(draft) = core.open_draft() {
+                let (app, paths) = (app.clone(), paths.clone());
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(f) = attach_all(&core, draft, &paths, false) {
+                        let _ = app.emit("refused", f);
+                    }
+                });
+                return;
+            }
             if let Some(path) = profile(paths) {
                 let app = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let _ = match read_profile(&app, &path) {
                         Ok(p) => app.emit("profile", p),
-                        Err(f) => app.emit("profile-refused", f),
+                        Err(f) => app.emit("refused", f),
                     };
                 });
             }
         }
-        DragDropEvent::Leave => drop(app.emit("profile-over", false)),
+        DragDropEvent::Leave => over(""),
         _ => {}
     }
 }
@@ -384,6 +403,140 @@ fn remove_account(core: Core, account: i64) -> Result<()> {
     core.remove_account(account)
 }
 
+// ---- writing
+
+#[derive(Serialize)]
+struct Restored {
+    /// The draft that was open when Talaria stopped without closing it.
+    open: Option<i64>,
+    /// Messages that were waiting to be sent and are drafts again.
+    held: usize,
+}
+
+#[tauri::command(async)]
+fn restored(core: Core) -> Result<Restored> {
+    let (open, held) = core.restored()?;
+    Ok(Restored { open, held })
+}
+
+#[tauri::command]
+async fn new_draft(core: Core<'_>, draft: Draft, quote: Option<QuoteOf>) -> Result<Writing> {
+    core.new_draft(draft, quote).await
+}
+
+#[tauri::command]
+async fn edit_draft(core: Core<'_>, id: i64) -> Result<Writing> {
+    core.edit_draft(id).await
+}
+
+#[tauri::command(async)]
+fn save_draft(core: Core, draft: Draft) -> Result<()> {
+    core.save_draft(&draft)
+}
+
+#[tauri::command]
+async fn close_draft(core: Core<'_>, id: i64, keep: bool) -> Result<()> {
+    if keep {
+        core.close_draft(id)
+    } else {
+        core.discard(id).await
+    }
+}
+
+/// Pasted text from anywhere, made safe for the editor.
+#[tauri::command(async)]
+fn clean_html(html: String) -> String {
+    compose::clean(&html, false, compose::plain_picture)
+}
+
+#[tauri::command(async)]
+fn html_to_text(html: String) -> String {
+    compose::to_text(&html)
+}
+
+#[tauri::command(async)]
+fn text_to_html(text: String) -> String {
+    compose::to_html(&text)
+}
+
+#[tauri::command(async)]
+fn files_of(core: Core, draft: i64) -> Result<Vec<FileView>> {
+    core.files_of(draft)
+}
+
+/// Attaches one after the other. The first problem is reported, the other files are still attached.
+fn attach_all(core: &Engine, draft: i64, paths: &[PathBuf], inline: bool) -> Result<Vec<FileView>> {
+    let (mut added, mut problem) = (Vec::new(), None);
+    for path in paths {
+        match core.attach_path(draft, path, inline) {
+            Ok(f) => added.push(f),
+            Err(f) => drop(problem.get_or_insert(f)),
+        }
+    }
+    match problem {
+        // Pictures are put into the text by the caller, which has to hear about those that worked.
+        Some(f) if added.is_empty() || !inline => Err(f),
+        _ => Ok(added),
+    }
+}
+
+#[tauri::command]
+async fn pick_files(
+    app: AppHandle,
+    core: Core<'_>,
+    draft: i64,
+    inline: bool,
+) -> Result<Vec<FileView>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file();
+    if inline {
+        dialog = dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+    }
+    dialog.pick_files(move |paths| {
+        let _ = tx.send(paths);
+    });
+    let paths: Vec<PathBuf> = rx
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .collect();
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || attach_all(&core, draft, &paths, inline))
+        .await
+        .map_err(|_| Fail::other("The files could not be attached."))?
+}
+
+/// Pasted content. It arrives as plain bytes, described in the headers.
+#[tauri::command(async)]
+fn attach_bytes(core: Core, request: tauri::ipc::Request<'_>) -> Result<FileView> {
+    let header = |name| {
+        let value = request.headers().get(name).and_then(|v| v.to_str().ok());
+        value.unwrap_or_default().to_owned()
+    };
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(Fail::other("Nothing was pasted."));
+    };
+    let draft = header("x-draft")
+        .parse()
+        .map_err(|_| Fail::other("This draft is no longer here."))?;
+    let name = message::decode(&header("x-name")).unwrap_or_default();
+    core.attach_bytes(
+        draft,
+        &name,
+        &header("x-type"),
+        header("x-inline") == "1",
+        data,
+    )
+}
+
+#[tauri::command(async)]
+fn detach(core: Core, draft: i64, file: i64) -> Result<()> {
+    core.detach(draft, file)
+}
+
 #[tauri::command]
 async fn send(core: Core<'_>, draft: Draft) -> Result<()> {
     core.send(draft).await
@@ -391,17 +544,96 @@ async fn send(core: Core<'_>, draft: Draft) -> Result<()> {
 
 #[tauri::command(async)]
 fn outbox(core: Core) -> Result<Vec<Waiting>> {
-    store::outbox(&core.db())
+    store::outbox(&core.read())
 }
 
 #[tauri::command]
 async fn resend(core: Core<'_>, id: i64) -> Result<()> {
-    core.resend(id).await
+    core.dispatch(id, false).await
 }
 
 #[tauri::command(async)]
-fn take_back(core: Core, id: i64) -> Result<Draft> {
+fn take_back(core: Core, id: i64) -> Result<i64> {
     core.take_back(id)
+}
+
+#[tauri::command]
+async fn arrived(core: Core<'_>, id: i64) -> Result<()> {
+    core.arrived(id)
+}
+
+#[tauri::command(async)]
+fn signatures(core: Core) -> Result<Vec<Signature>> {
+    store::signatures(&core.read())
+}
+
+#[tauri::command(async)]
+fn save_signature(core: Core, mut signature: Signature) -> Result<i64> {
+    signature.html = compose::clean(&signature.html, false, compose::plain_picture);
+    store::save_signature(&mut core.db(), &signature)
+}
+
+#[tauri::command(async)]
+fn delete_signature(core: Core, id: i64) -> Result<()> {
+    core.db()
+        .execute("DELETE FROM signatures WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Prefs {
+    undo_secs: u64,
+    rich: bool,
+}
+
+#[tauri::command(async)]
+fn prefs(core: Core) -> Result<Prefs> {
+    Ok(Prefs {
+        undo_secs: core.undo_secs()?,
+        rich: store::setting(&core.read(), "rich")?.as_deref() != Some("0"),
+    })
+}
+
+#[tauri::command(async)]
+fn set_pref(core: Core, key: String, value: u32) -> Result<()> {
+    if !matches!(
+        (key.as_str(), value),
+        ("undo_secs", 0..=60) | ("rich", 0..=1)
+    ) {
+        return Err(Fail::other("This setting does not exist."));
+    }
+    store::set_setting(&core.db(), &key, &value.to_string())
+}
+
+/// The window asked whether it may close. Without an answer from the interface it closes anyway,
+/// and what is waiting becomes a draft.
+#[derive(Default)]
+struct Closing(AtomicBool);
+
+fn closing(app: &AppHandle) {
+    let state = app.state::<Closing>();
+    state.0.store(false, SeqCst);
+    let _ = app.emit("closing", ());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        if !app.state::<Closing>().0.load(SeqCst) {
+            let core = app.state::<Arc<Engine>>().inner().clone();
+            let _ = core.quit(Quit::Keep).await;
+            app.exit(0);
+        }
+    });
+}
+
+#[tauri::command]
+async fn quit(app: AppHandle, core: Core<'_>, how: Quit) -> Result<Left> {
+    app.state::<Closing>().0.store(true, SeqCst);
+    let left = core.quit(how).await?;
+    let stay = left.held + left.going > 0 || (how == Quit::Send && left.failed > 0);
+    if !stay {
+        app.exit(0);
+    }
+    Ok(left)
 }
 
 /// Returns false when the user closes the dialog.
@@ -449,10 +681,15 @@ fn open_link(app: AppHandle, url: Url) {
     open_outside(&app, &url);
 }
 
-/// Serves message HTML to the reader's frame: /<id>, /<id>?images=1 and /<id>/cid/<hex>.
+/// Serves message HTML to the reader's frame: /<id>, /<id>?images=1 and /<id>/cid/<hex>. The editor
+/// gets the pictures of a draft from /draft/<file>.
 async fn page(core: &Engine, req: &Request<Vec<u8>>) -> Option<(String, Vec<u8>)> {
     let mut parts = req.uri().path().trim_start_matches('/').split('/');
-    let id = parts.next()?.parse().ok()?;
+    let first = parts.next()?;
+    if first == "draft" {
+        return core.picture(parts.next()?.parse().ok()?);
+    }
+    let id = first.parse().ok()?;
     let raw = core.raw(id).await.ok()?;
     match (parts.next(), parts.next()) {
         (Some("cid"), Some(cid)) => message::inline_image(&raw, &message::decode(cid)?),
@@ -499,10 +736,14 @@ fn main() {
         })
         .manage(SignIn::default())
         .manage(Importing::default())
-        .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(e) = event {
-                dropped(window.app_handle(), e);
+        .manage(Closing::default())
+        .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(e) => dropped(window.app_handle(), e),
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                closing(window.app_handle());
             }
+            _ => {}
         })
         .setup(|app| {
             let mut dir = app.path().app_local_data_dir()?;
@@ -560,10 +801,29 @@ fn main() {
             import_account,
             set_leave_on_server,
             remove_account,
+            restored,
+            new_draft,
+            edit_draft,
+            save_draft,
+            close_draft,
+            clean_html,
+            html_to_text,
+            text_to_html,
+            files_of,
+            pick_files,
+            attach_bytes,
+            detach,
             send,
             outbox,
             resend,
             take_back,
+            arrived,
+            signatures,
+            save_signature,
+            delete_signature,
+            prefs,
+            set_pref,
+            quit,
             save_attachment,
             open_link
         ])

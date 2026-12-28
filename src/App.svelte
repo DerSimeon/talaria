@@ -2,14 +2,16 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type Refused, type Waiting } from "./lib/api";
+  import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type QuoteOf, type Refused, type Waiting, type Writing } from "./lib/api";
   import Composer from "./lib/Composer.svelte";
-  import { answer, fromMailto, initials, type ReplyMode } from "./lib/format";
+  import { answer, blank, fromMailto, initials, type ReplyMode } from "./lib/format";
   import Icon from "./lib/Icon.svelte";
   import Import from "./lib/Import.svelte";
   import MessageList from "./lib/MessageList.svelte";
+  import Outgoing from "./lib/Outgoing.svelte";
   import Reader from "./lib/Reader.svelte";
   import Setup from "./lib/Setup.svelte";
+  import WritingSettings from "./lib/WritingSettings.svelte";
 
   let accounts = $state<Account[] | null>(null);
   /** 0 stands for all accounts together. */
@@ -33,15 +35,20 @@
   let version = $state(0);
   let adding = $state(false);
   let profile = $state.raw<Profile | null>(null);
-  /** A profile is being dragged over the window. */
-  let over = $state(false);
+  /** What is being dragged over the window. */
+  let over = $state<"" | "profile" | "files">("");
   let providers = $state.raw<Provider[]>([]);
   /** The account a dialog is about. */
   let about = $state(0);
   let waiting = $state.raw<Waiting[]>([]);
-  let writing = $state<{ draft: Draft; note: string } | null>(null);
+  /** How much of each message has been handed over. */
+  let parts = $state<Record<number, number>>({});
+  let writing = $state.raw<{ start: Writing; note: string; fresh: boolean } | null>(null);
+  /** Messages that were waiting when Talaria stopped and are drafts now. */
+  let restored = $state(0);
+  let left = $state({ held: 0, going: 0 });
   let toast = $state("");
-  let dialog = $state<"" | "keys" | "account" | "password" | "remove" | "erase">("");
+  let dialog = $state<"" | "keys" | "account" | "password" | "remove" | "erase" | "writing" | "quit">("");
   let erasing = $state.raw<number[]>([]);
   let password = $state("");
   let refused = $state("");
@@ -67,6 +74,8 @@
   // On the root element, so that the composer and dialogs follow too.
   $effect(() => { document.documentElement.className = me ? `c${me.color}` : ""; });
   const main = $derived(boxes.filter((b) => b.key === "starred" || (b.role && b.role !== "junk")));
+  const undecided = $derived(waiting.filter((w) => w.state === "failed" || w.state === "uncertain"));
+  const outgoing = $derived(waiting.filter((w) => !undecided.includes(w)));
   const more = $derived(boxes.filter((b) => !main.includes(b)));
   const moreOpen = $derived(more.find((b) => b.key === key));
 
@@ -159,13 +168,17 @@
   onMount(() => {
     const off = [
       listen<CoreEvent>("core", ({ payload: e }) => {
-        if (e.type === "outbox") loadOutbox();
+        if (e.type === "outbox") loadOutbox().catch((e) => say(reason(e)));
+        else if (e.type === "sent") say("Message sent.");
+        else if (e.type === "progress") parts[e.id] = e.part;
+        else if (e.type === "files" || e.type === "attaching") return; // the composer listens itself
         else if (e.type === "changed") { if (!account || e.account === account) changed(); else loadUnread(); }
         else { const a = find(e.account); if (a) a.status = e.status; }
       }),
-      listen<boolean>("profile-over", ({ payload }) => (over = payload)),
+      listen<typeof over>("over", ({ payload }) => (over = payload)),
       listen<Profile>("profile", ({ payload }) => openProfile(payload)),
-      listen<{ message: string }>("profile-refused", ({ payload }) => say(payload.message)),
+      listen<{ message: string }>("refused", ({ payload }) => say(payload.message)),
+      listen("closing", closing),
       listen<string>("mailto", ({ payload }) => write(fromMailto(payload, writer()))),
     ];
     (async () => {
@@ -173,12 +186,9 @@
       providers = await api.providers();
       await loadAccounts();
       await Promise.all([load(true), loadUnread(), loadOutbox()]);
-      const kept = localStorage.getItem("draft");
-      if (kept && accounts?.length) {
-        const draft: Draft = JSON.parse(kept);
-        if (!find(draft.account)) draft.account = writer();
-        writing = { draft, note: "Restored from before Talaria closed." };
-      }
+      const before = await api.restored();
+      restored = before.held;
+      if (before.open) writing = { start: await api.editDraft(-before.open), note: "Restored from before Talaria closed.", fresh: false };
     })().catch((e) => (failed = reason(e)));
     return () => off.forEach((o) => o.then((f) => f()));
   });
@@ -196,6 +206,7 @@
   }
   function openMessage(id: number) {
     current = id;
+    if (id < 0 || key === "drafts" || lines.get(id)?.draft) return void edit(id);
     open = true;
   }
   function go(by: number) {
@@ -203,7 +214,7 @@
     const id = list.ids[Math.max(0, Math.min(list.ids.length - 1, at + by))];
     if (id === undefined) return;
     current = id;
-    if (innerWidth > 1000) open = true;
+    if (innerWidth > 1000 && key !== "drafts") open = true;
     messages?.reveal(id, !open || innerWidth > 1000);
   }
 
@@ -218,6 +229,7 @@
     if (!ids.length) return;
     const moves = ["archive", "trash", "inbox", "erase"].includes(action);
     if (moves && !searching && action === key) return;
+    if (key === "drafts" && !searching && action !== "erase") return say("Drafts can only be opened or deleted.");
     const what = noun(ids, whole);
     if (moves) {
       const old = list;
@@ -241,7 +253,7 @@
   }
   function trash(ids: number[]) {
     if (!ids.length) return;
-    if (key !== "trash") return void act(ids, "trash");
+    if (searching || (key !== "trash" && key !== "drafts")) return void act(ids, "trash");
     erasing = ids;
     ask("erase");
   }
@@ -249,37 +261,77 @@
   const toggleStar = (ids: number[]) => act(ids, ids.every((id) => lines.get(id)?.flagged) ? "unstar" : "star");
 
   // ---- writing
-  function write(draft: Draft, note = "") {
-    if (writing) return say("Finish or close the message you are writing first.");
-    writing = { draft, note };
+  const taken = () => writing !== null && (say("Finish or close the message you are writing first."), true);
+  /** Between the key press and the open composer, a second key press must not start another one. */
+  let starting = false;
+  async function start(make: () => Promise<Writing>, fresh: boolean) {
+    if (taken() || starting) return;
+    starting = true;
+    try {
+      writing = { start: await make(), note: "", fresh };
+    } catch (e) {
+      say(reason(e));
+    } finally {
+      starting = false;
+    }
   }
+  const write = (draft: Draft, quote: QuoteOf | null = null) => start(() => api.newDraft(draft, quote), true);
+  const edit = (id: number) => start(() => api.editDraft(id), false);
   /** The account to write from. */
   const writer = () => account || (accounts?.[0]?.id ?? 0);
-  const compose = () => write({ account: writer(), to: "", cc: "", bcc: "", subject: "", body: "", reply_to: null });
+  const compose = () => write(blank(writer()));
   async function reply(mode: ReplyMode) {
     if (current === null) return;
     const id = open && reading ? reading : current;
     const from = find(lines.get(current)?.account) ?? find(writer());
     if (!from) return;
     try {
-      const o = await api.origin(id);
-      write(answer(mode, o, id, from), mode === "forward" && o.files ? "The attachments are not included. Talaria cannot forward them yet." : "");
+      const { draft, quote } = answer(mode, await api.origin(id), id, from);
+      await write(draft, quote);
     } catch (e) {
       say(reason(e));
     }
   }
-  async function settle(w: Waiting, how: "resend" | "edit" | "drop") {
+  async function settle(w: Waiting, how: "resend" | "edit" | "keep" | "arrived") {
     try {
-      if (how === "resend") { await api.resend(w.id); say("Message sent."); }
-      else {
-        if (how === "edit" && writing) return say("Finish or close the message you are writing first.");
-        const draft = await api.takeBack(w.id);
-        if (how === "edit") write(draft);
-      }
+      if (how === "resend") return await api.resend(w.id);
+      if (how === "arrived") return await api.arrived(w.id);
+      const draft = await api.takeBack(w.id);
+      if (how === "keep" || writing) return say(w.state === "uncertain" ? "The message is in Drafts." : "Not sent. The message is in Drafts.");
+      await edit(-draft);
+    } catch (e) {
+      // What went wrong with sending is shown above the mail.
+      if (how !== "resend") say(reason(e));
+    }
+  }
+  const undo = (w: Waiting) => settle(w, "edit");
+
+  // ---- quitting
+  async function closing() {
+    try {
+      await composer?.leave();
+      quitting(await api.quit("ask"));
     } catch (e) {
       say(reason(e));
     }
-    loadOutbox();
+  }
+  function quitting(now: { held: number; going: number }) {
+    left = now;
+    if (!now.held && !now.going) return;
+    modal?.close();
+    ask("quit");
+    if (!now.held) quit("keep"); // nothing to decide, only to finish
+  }
+  async function quit(how: "send" | "keep") {
+    busy = true;
+    try {
+      const now = await api.quit(how);
+      if (now.failed) modal?.close();
+    } catch (e) {
+      refused = reason(e);
+    } finally {
+      busy = false;
+    }
   }
 
   // ---- account
@@ -302,11 +354,11 @@
     }
   }
   async function removeAccount() {
+    if (writing) return void (refused = "Finish or close the message you are writing first.");
     busy = true;
     try {
       await api.removeAccount(about);
       modal?.close();
-      if (JSON.parse(localStorage.getItem("draft") ?? "{}").account === about) localStorage.removeItem("draft");
       lines.clear();
       await loadAccounts();
       show("inbox");
@@ -360,7 +412,7 @@
   const KEYS = [
     ["J", "Next message"], ["K", "Previous message"], ["Enter", "Open message"], ["Esc", "Back, or close"], ["C", "Write a message"],
     ["R", "Reply"], ["A", "Reply all"], ["F", "Forward"], ["E", "Archive"], ["#", "Delete"], ["U", "Mark as read or unread"],
-    ["S", "Star"], ["X", "Select"], ["/", "Search"], ["Ctrl 1–9", "Switch account"], ["F5", "Check for mail"], ["Ctrl Enter", "Send"], ["?", "Show this list"],
+    ["S", "Star"], ["X", "Select"], ["/", "Search"], ["Ctrl 1–9", "Switch account"], ["F5", "Check for mail"], ["Ctrl Enter", "Send"], ["Ctrl Z", "Undo sending"], ["?", "Show this list"],
   ];
   function keydown(e: KeyboardEvent) {
     if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) {
@@ -372,6 +424,11 @@
     if (e.ctrlKey && !e.altKey && e.key >= "1" && e.key <= "9") {
       const to = [...(several ? [0] : []), ...accounts.map((a) => a.id)][+e.key - 1];
       if (to !== undefined) { e.preventDefault(); show("inbox", to); }
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "z" && !writing && !(e.target as HTMLElement).matches("input")) {
+      const last = outgoing.findLast((w) => w.state === "held");
+      if (last) { e.preventDefault(); undo(last); }
       return;
     }
     if (e.key === "Escape") {
@@ -427,6 +484,7 @@
       <span class="sr" role="status">{syncing ? "Checking for mail" : ""}</span>
       <button type="button" class={["ib", syncing && "spin"]} title={syncing ? "Checking for mail…" : "Check for mail (F5)"} aria-label="Check for mail" onclick={refresh}><Icon name="refresh" /></button>
       <button type="button" class="ib" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onclick={() => ask("keys")}><Icon name="keys" /></button>
+      <button type="button" class="ib" title="Signatures and undo send" aria-label="Signatures and undo send" onclick={() => ask("writing")}><Icon name="gear" /></button>
       <button type="button" class="ib" title="Account" aria-label="Account" onclick={() => ask("account")}><Icon name="user" /></button>
       <button type="button" class="tb main" title="Write a message (C)" onclick={compose}><Icon name="pen" />Write</button>
     </div>
@@ -450,13 +508,20 @@
       <button type="button" class="ib" title="Add account" aria-label="Add account" onclick={add}><Icon name="plus" /></button>
     </nav>
     <div class="banners" role="status">
-      {#each waiting as w (w.id)}
+      {#if restored}
         <div class="banner">
-          <span>{#if w.state === "uncertain"}<b>Delivery uncertain:</b> “{w.draft.subject || "No subject"}” to {w.draft.to}. {w.error} It may have arrived. Sending again could deliver it twice.
-            {:else}<b>Not sent:</b> “{w.draft.subject || "No subject"}” to {w.draft.to}. {w.error}{/if}</span>
+          <span>{restored > 1 ? `${restored} messages were` : "A message was"} still waiting when Talaria stopped. Nothing was sent; you find {restored > 1 ? "them" : "it"} in Drafts.</span>
+          <button type="button" class="tb" onclick={() => { restored = 0; show("drafts", 0); }}>Open Drafts</button>
+          <button type="button" class="tb" onclick={() => (restored = 0)}>Close</button>
+        </div>
+      {/if}
+      {#each undecided as w (w.id)}
+        <div class="banner">
+          <span>{#if w.state === "uncertain"}<b>Delivery uncertain:</b> “{w.subject || "No subject"}” to {w.to}. {w.error} It may have arrived. Sending again could deliver it twice.
+            {:else}<b>Not sent:</b> “{w.subject || "No subject"}” to {w.to}. {w.error}{/if}</span>
           <button type="button" class="tb" onclick={() => settle(w, "resend")}>Send again</button>
           <button type="button" class="tb" onclick={() => settle(w, "edit")}>Edit</button>
-          <button type="button" class="tb" onclick={() => settle(w, "drop")}>{w.state === "uncertain" ? "It arrived" : "Discard"}</button>
+          <button type="button" class="tb" onclick={() => settle(w, w.state === "uncertain" ? "arrived" : "keep")}>{w.state === "uncertain" ? "It arrived" : "Move to Drafts"}</button>
         </div>
       {/each}
       {#each broken as a (a.id)}
@@ -507,18 +572,35 @@
     </main>
   </div>
   {#if writing}
-    <Composer bind:this={composer} start={writing.draft} note={writing.note} {accounts} close={() => (writing = null)} sent={say} />
+    <Composer bind:this={composer} {...writing} {accounts} close={() => (writing = null)} {say} />
   {/if}
 {/if}
 
 {#if dialog}
-  <dialog bind:this={modal} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", erase: "Delete forever" }[dialog]}>
+  <dialog bind:this={modal} class={dialog} oncancel={(e) => { if (dialog === "quit" && busy) e.preventDefault(); }} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", writing: "Writing", quit: "Close Talaria", erase: "Delete forever" }[dialog]}>
     {#if dialog === "keys"}
       <h2>Keyboard shortcuts</h2>
       <ul class="keys">{#each KEYS as [k, what]}<li>{what}<kbd>{k}</kbd></li>{/each}</ul>
       <div class="actions"><button type="button" class="tb" onclick={() => modal?.close()}>Close</button></div>
+    {:else if dialog === "writing"}
+      <WritingSettings accounts={accounts ?? []} {account} close={() => modal?.close()} />
+    {:else if dialog === "quit"}
+      {#if busy}
+        <h2>Sending…</h2>
+        <p>Talaria closes as soon as this is done.</p>
+      {:else}
+        <h2>{left.held > 1 ? `${left.held} messages have` : "A message has"} not been sent yet</h2>
+        <p>Send {left.held > 1 ? "them" : "it"} now, or keep {left.held > 1 ? "them" : "it"} in Drafts?</p>
+        {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
+        <div class="actions">
+          <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
+          <span class="gap"></span>
+          <button type="button" class="tb" onclick={() => quit("keep")}>Keep in Drafts</button>
+          <button type="button" class="tb main" onclick={() => quit("send")}>Send now</button>
+        </div>
+      {/if}
     {:else if dialog === "erase"}
-      <h2>Delete {erasing.length > 1 ? "" : "this "}{noun(erasing)} forever?</h2>
+      <h2>Delete {erasing.length > 1 ? "" : "this "}{key === "drafts" ? (erasing.length > 1 ? `${erasing.length} drafts` : "draft") : noun(erasing)} forever?</h2>
       <p>This cannot be undone.</p>
       <div class="actions">
         <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
@@ -560,6 +642,7 @@
       {#if who.protocol === "pop3"}
         <p>This deletes the account’s mail from this PC for good. {who.leave_on_server ? "What is still on the server stays there, but sent mail and mail deleted there exists only here." : "This PC has the only copy, so it cannot be brought back."}</p>
       {:else}<p>Its mail and password are deleted from this PC. Mail on the server stays.</p>{/if}
+      {#if waiting.some((w) => w.account === about)}<p><b>Messages of this account that have not been sent are deleted too.</b></p>{/if}
       {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
       <div class="actions">
         <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
@@ -587,8 +670,11 @@
     {/if}
   </dialog>
 {/if}
-{#if over}<div class="drop">Drop the profile to see its accounts</div>{/if}
-<div class={["toast", toast && "up"]} role="status">{toast}</div>
+{#if over}<div class="drop">{over === "files" ? "Drop the files to attach them" : "Drop the profile to see its accounts"}</div>{/if}
+<div class="low">
+  <Outgoing waiting={outgoing} {parts} {undo} />
+  <div class={["toast", toast && "up"]} role="status">{toast}</div>
+</div>
 
 <style>
   .app { height: 100%; display: grid; grid-template: auto auto minmax(0, 1fr) / auto minmax(0, 1fr); grid-template-areas: "bar bar" "rail banners" "rail main"; padding: 0 0.5rem 0.5rem; }
@@ -643,9 +729,12 @@
   kbd { min-width: 1.7rem; padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 4px; text-align: center; font: inherit; white-space: nowrap; }
   dialog p + p { margin-top: 0.7rem; }
   dialog .bad { margin-top: 0.7rem; }
-  .toast { position: fixed; left: 50%; bottom: 1.2rem; z-index: 30; max-width: calc(100vw - 32px); padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translate(-50%, 12px); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
+  .low { position: fixed; left: 50%; bottom: 1.2rem; z-index: 30; translate: -50%; display: grid; justify-items: center; gap: 0.5rem; width: max-content; max-width: min(36rem, calc(100vw - 32px)); pointer-events: none; }
+  .toast:empty { display: none; }
+  .toast { max-width: 100%; padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translateY(12px); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
   .drop { position: fixed; inset: 0.5rem; z-index: 40; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); font-size: 1.3rem; font-weight: 650; }
-  .toast.up { opacity: 1; transform: translate(-50%, 0); }
+  .toast.up { opacity: 1; transform: none; }
+  dialog.writing { width: min(38rem, calc(100vw - 24px)); }
   @media (max-width: 1000px) {
     main { grid-template-columns: minmax(0, 1fr); }
     .panel { grid-area: 1 / 1; }
