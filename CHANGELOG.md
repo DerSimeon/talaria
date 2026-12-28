@@ -2,6 +2,10 @@
 
 The section of a version becomes its release notes, which Talaria shows before it installs the update.
 
+## 0.1.1
+
+- The first version that Talaria can install by itself. Nothing else has changed.
+
 ## 0.1.0
 
 - Several accounts with IMAP or POP3, and one combined inbox
