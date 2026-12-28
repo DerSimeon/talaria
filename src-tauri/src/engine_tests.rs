@@ -962,3 +962,37 @@ fn attachments_have_limits_and_leave_nothing_behind() {
         0
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_new_mail_is_announced() {
+    creds::init().unwrap();
+    let mail = server().await;
+    let sender = app(mail.settings("bob", Tls::Implicit)).await;
+    let write = |s: &str| sender.draft("ann@example.test", s);
+    sender.send(write("before")).await.unwrap();
+    for pop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let heard: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let ears = heard.clone();
+        let core = Engine::new(&dir.path().join("t.db"), move |e| {
+            if let Event::Arrived { ids } = e {
+                ears.lock().unwrap().push(ids.len());
+            }
+        })
+        .unwrap();
+        let mut settings = mail.settings("ann", Tls::Implicit);
+        if pop {
+            settings.protocol = Protocol::Pop3;
+            settings.incoming.port = mail.ports[4];
+        }
+        let id = core.add_account(settings, secret()).await.unwrap();
+        core.refresh(id).await;
+        assert!(heard.lock().unwrap().is_empty(), "old mail is no news");
+        sender.send(write("one")).await.unwrap();
+        sender.send(write("two")).await.unwrap();
+        core.refresh(id).await;
+        core.refresh(id).await;
+        assert_eq!(*heard.lock().unwrap(), [2], "once, pop3: {pop}");
+        core.remove_account(id).unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Origin } from "./api";
-import { answer, fromMailto, group, initials, links } from "./format";
+import { answer, fromMailto, group, initials, links, tree } from "./format";
 
 const now = new Date(2026, 11, 28, 0, 30).getTime();
 const at = (...d: [number, number, number, number]) => new Date(...d).getTime() / 1000;
@@ -35,4 +35,12 @@ test("mailto cannot add a hidden recipient", () => {
 
 test("initials", () => {
   expect([initials("Tomas Reve"), initials("ann@x.test"), initials("!!")]).toEqual(["TR", "AX", "?"]);
+});
+
+test("archives become folders", () => {
+  const e = (index: number, path: string, folder = false) => ({ index, path, size: 1, folder });
+  const root = tree([e(0, "b/c/2.txt"), e(1, "b/c/10.txt"), e(2, "b", true), e(3, "a.txt"), e(4, "empty", true)]);
+  expect(root.folders.map((f) => f.name)).toEqual(["b", "empty"]);
+  expect(root.files.map((f) => f.index)).toEqual([3]);
+  expect(root.folders[0]!.folders[0]!.files.map((f) => f.name)).toEqual(["2.txt", "10.txt"]);
 });

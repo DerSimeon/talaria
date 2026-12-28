@@ -19,7 +19,9 @@ Three independent settings, 27 combinations. Each controls its own region and ne
 The top bar always holds the account name, search, shortcuts, Customize and Write.
 
 Customize opens as its own column, so each change is visible as it is made. It also sets theme, accent,
-account colours, density, text size, sender initials, message preview, motion and undo delay.
+account colours, density, font, text size, sender initials, message preview, motion, the buttons shown when
+pointing at a message, swipe actions, notifications and undo delay. Signatures and shortcuts open from there.
+Saved settings are known before the first frame, so the window never flashes in the wrong colours.
 
 Below 1000 px one mail panel shows at a time. Below 760 px List becomes Menu and Sidebar becomes Tabs.
 The saved choice is kept and returns when the window is wide enough.
@@ -35,13 +37,17 @@ show only the dot; the name is in the open message and is read out by screen rea
 
 **Density.** Compact, regular and roomy change row padding only.
 
-**Motion.** Only `transform` and `opacity`. Off when the system or the user asks for reduced motion.
+**Motion.** Only `transform` and `opacity`. Three levels: full, fades only, off.
+Always off when the system asks for reduced motion.
 
 | Moment | Movement | Time |
 |---|---|---|
 | Open a message | Rise 8 to 12 px, fade in | 150 to 160 ms |
 | Archive, delete, undo | Remaining rows slide to their new place | 180 ms |
-| Composer | Enter from its docked edge, fade in | 200 ms |
+| Composer | Enter from its docked edge, fade in; leave the same way | 200 ms, 140 ms |
+| Preview | Rise 10 px, fade in | 160 ms |
+| Customize | Enter from the right | 180 ms |
+| Swipe | Row follows the finger; the colour behind it fills once letting go would act | none |
 | Undo send | Bar shrinks over the chosen delay, with the seconds as text | 5 to 60 s |
 
 **Conversations.** One list row per conversation, with the number of messages behind the name. The open
@@ -56,7 +62,7 @@ first says who signed it, then lists its accounts; passwords appear as dots only
 and connection errors appear as one bar above the mail, naming the account and the fix; the other
 accounts keep working.
 
-**Keyboard.** Every action has a key, `?` lists them, `Ctrl 1` to `Ctrl 9` switch accounts, and focus is always visible.
+**Keyboard.** Every action has a key, `?` lists them and lets you change single keys (two actions swap, so none is lost), `Ctrl 1` to `Ctrl 9` switch accounts, and focus is always visible.
 
 ## Writing and sending
 
@@ -64,3 +70,10 @@ accounts keep working.
 - **Undo send:** a dark bar at the bottom centre with the countdown and Undo (`Ctrl Z`). The same bar shows progress while sending. Messages that need a decision move to a banner above the mail.
 - **Attachments:** chips above the send button. A thin accent line along the bottom shows copying progress. The size warning uses the banner colours.
 - **Confirmations inside the composer** replace the button row instead of opening a dialog on top of it.
+
+## Previews
+
+- One dialog for every kind of file: name, size, Save as and Close stay in the same place. `Esc` goes back one level in an archive, then closes.
+- Archives are a plain tree. Files hidden for safety are mentioned above it.
+- What cannot be shown says why and offers Save as. Text and code use a monospace font with line numbers for code, without syntax colours.
+- Markdown and mail stay on white paper in both themes.

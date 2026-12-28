@@ -1,17 +1,23 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount, tick } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type QuoteOf, type Refused, type Waiting, type Writing } from "./lib/api";
+  import Accounts from "./lib/Accounts.svelte";
   import Composer from "./lib/Composer.svelte";
-  import { answer, blank, fromMailto, initials, type ReplyMode } from "./lib/format";
+  import Customize from "./lib/Customize.svelte";
+  import Folders, { folderIcon } from "./lib/Folders.svelte";
+  import { answer, blank, fromMailto, type ReplyMode } from "./lib/format";
   import Icon from "./lib/Icon.svelte";
   import Import from "./lib/Import.svelte";
+  import Keys from "./lib/Keys.svelte";
+  import { fit, keyOf, look, shortcutFor, tip, type Shortcut } from "./lib/look.svelte";
   import MessageList from "./lib/MessageList.svelte";
   import Outgoing from "./lib/Outgoing.svelte";
   import Reader from "./lib/Reader.svelte";
   import Setup from "./lib/Setup.svelte";
-  import WritingSettings from "./lib/WritingSettings.svelte";
+  import Signatures from "./lib/Signatures.svelte";
 
   let accounts = $state<Account[] | null>(null);
   /** 0 stands for all accounts together. */
@@ -54,6 +60,7 @@
   let refused = $state("");
   let busy = $state(false);
   let failed = $state("");
+  let customizing = $state(false);
 
   let messages = $state<ReturnType<typeof MessageList>>();
   let composer = $state<ReturnType<typeof Composer>>();
@@ -71,8 +78,20 @@
   const searching = $derived(term !== "");
   const thread = $derived(current === null ? 0 : (list.threads[list.ids.indexOf(current)] ?? 0));
   const who = $derived(find(about));
+  const now = $derived(fit());
+  /** One panel shows either the list or the message. */
+  const single = $derived(now.mail === "full");
   // On the root element, so that the composer and dialogs follow too.
-  $effect(() => { document.documentElement.className = me ? `c${me.color}` : ""; });
+  $effect.pre(() => {
+    const root = document.documentElement;
+    root.className = me && look.tint ? `c${me.color}` : `a-${look.accent}`;
+    root.style.colorScheme = look.theme === "system" ? "" : look.theme;
+    root.style.fontSize = `${look.size}px`;
+    Object.assign(root.dataset, { font: look.font, motion: look.motion });
+  });
+  // The title bar belongs to Windows.
+  $effect(() => void getCurrentWindow().setTheme(look.theme === "system" ? null : look.theme));
+  $effect(() => { if (single) open = false; });
   const main = $derived(boxes.filter((b) => b.key === "starred" || (b.role && b.role !== "junk")));
   const undecided = $derived(waiting.filter((w) => w.state === "failed" || w.state === "uncertain"));
   const outgoing = $derived(waiting.filter((w) => !undecided.includes(w)));
@@ -178,6 +197,7 @@
       listen<typeof over>("over", ({ payload }) => (over = payload)),
       listen<Profile>("profile", ({ payload }) => openProfile(payload)),
       listen<{ message: string }>("refused", ({ payload }) => say(payload.message)),
+      listen<{ account: number; id: number }>("arrived", ({ payload }) => arrived(payload)),
       listen("closing", closing),
       listen<string>("mailto", ({ payload }) => write(fromMailto(payload, writer()))),
     ];
@@ -202,7 +222,17 @@
     picked.clear();
     lines.clear();
     list = { ids: [], dates: [], threads: [] };
-    load(true).catch((e) => say(reason(e)));
+    return load(true).catch((e) => say(reason(e)));
+  }
+  /** A notification was clicked. */
+  async function arrived(to: { account: number; id: number }) {
+    if (dialog || adding || profile) return;
+    await show("inbox", account && account !== to.account ? to.account : account);
+    // A later reply may stand for the conversation by now.
+    const id = list.ids.includes(to.id) ? to.id : (await api.thread(to.id).catch(() => [])).map((m) => m.id).findLast((id) => list.ids.includes(id));
+    if (id === undefined) return;
+    openMessage(id);
+    messages?.reveal(id, false);
   }
   function openMessage(id: number) {
     current = id;
@@ -214,8 +244,8 @@
     const id = list.ids[Math.max(0, Math.min(list.ids.length - 1, at + by))];
     if (id === undefined) return;
     current = id;
-    if (innerWidth > 1000 && key !== "drafts") open = true;
-    messages?.reveal(id, !open || innerWidth > 1000);
+    if (!single && key !== "drafts") open = true;
+    messages?.reveal(id, !open || !single);
   }
 
   // ---- acting on messages
@@ -235,7 +265,7 @@
       const old = list;
       ids.forEach((id) => leaving.add(id));
       list = visible(list);
-      if (current !== null && leaving.has(current)) { step(old); if (innerWidth <= 1000) open = false; }
+      if (current !== null && leaving.has(current)) { step(old); if (single) open = false; }
       picked.clear();
     } else {
       const patch = { read: { seen: true }, unread: { seen: false }, star: { flagged: true }, unstar: { flagged: false } }[action as "read"];
@@ -409,18 +439,20 @@
   }
 
   // ---- keyboard
-  const KEYS = [
-    ["J", "Next message"], ["K", "Previous message"], ["Enter", "Open message"], ["Esc", "Back, or close"], ["C", "Write a message"],
-    ["R", "Reply"], ["A", "Reply all"], ["F", "Forward"], ["E", "Archive"], ["#", "Delete"], ["U", "Mark as read or unread"],
-    ["S", "Star"], ["X", "Select"], ["/", "Search"], ["Ctrl 1–9", "Switch account"], ["F5", "Check for mail"], ["Ctrl Enter", "Send"], ["Ctrl Z", "Undo sending"], ["?", "Show this list"],
-  ];
+  const RUN: Record<Shortcut, () => void> = {
+    next: () => go(1), prev: () => go(-1), write: compose, reply: () => reply("reply"), all: () => reply("all"), forward: () => reply("forward"),
+    archive: () => act(targets(), "archive"), trash: () => trash(targets()), read: () => toggleRead(targets()), star: () => toggleStar(targets()),
+    select: () => { if (current !== null) picked.has(current) ? picked.delete(current) : picked.add(current); },
+    search: () => box?.select(), keys: () => ask("keys"),
+  };
+  const ALSO: Record<string, Shortcut> = { ArrowDown: "next", ArrowUp: "prev", Delete: "trash" };
   function keydown(e: KeyboardEvent) {
     if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) {
       e.preventDefault(); // the webview would reload the whole app
       refresh();
       return;
     }
-    if (dialog || adding || profile || !accounts?.length) return;
+    if (dialog || adding || profile || !accounts?.length || document.querySelector("dialog[open]")) return;
     if (e.ctrlKey && !e.altKey && e.key >= "1" && e.key <= "9") {
       const to = [...(several ? [0] : []), ...accounts.map((a) => a.id)][+e.key - 1];
       if (to !== undefined) { e.preventDefault(); show("inbox", to); }
@@ -435,22 +467,20 @@
       if (writing) composer?.leave();
       else if (picked.size) picked.clear();
       else if (e.target === box) { if (q) clearSearch(); box?.blur(); }
-      else if (innerWidth <= 1000 && open) { open = false; if (current !== null) messages?.reveal(current, true); }
+      else if (single && open) { open = false; if (current !== null) messages?.reveal(current, true); }
       else if (searching) clearSearch();
+      else if (customizing) customizing = false;
       return;
     }
     if (writing || e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement).matches("input,textarea,select")) return;
-    const run: Record<string, () => void> = {
-      j: () => go(1), k: () => go(-1), ArrowDown: () => go(1), ArrowUp: () => go(-1), c: compose,
-      r: () => reply("reply"), a: () => reply("all"), f: () => reply("forward"),
-      e: () => act(targets(), "archive"), "#": () => trash(targets()), Delete: () => trash(targets()),
-      u: () => toggleRead(targets()), s: () => toggleStar(targets()),
-      x: () => { if (current !== null) picked.has(current) ? picked.delete(current) : picked.add(current); }, "?": () => ask("keys"), "/": () => box?.select(),
-    };
-    const f = run[e.key.length === 1 ? e.key.toLowerCase() : e.key];
-    if (f) { e.preventDefault(); f(); }
+    const which = ALSO[e.key] ?? shortcutFor(e.key);
+    if (which) { e.preventDefault(); RUN[which](); }
   }
 </script>
+
+{#snippet chooser()}
+  <Accounts mode={now.accounts} accounts={accounts ?? []} {account} {unread} show={(a) => show("inbox", a)} {add} />
+{/snippet}
 
 <svelte:window onkeydown={keydown} ononline={() => api.reconnect()} />
 
@@ -463,50 +493,39 @@
 {:else if adding}
   <Setup {added} cancel={() => (adding = false)} opened={openProfile} />
 {:else if accounts}
-  <div class={["app", open && "open"]}>
+  <div class={["app", `mail-${now.mail}`, `folders-${now.folders}`, open && "open"]}>
     <div class="bar">
-      <h1>{me?.name ?? "All inboxes"}</h1>
-      <nav class="tabs" aria-label="Folders">
-        {#each main as b (b.key)}
-          <button type="button" aria-current={b.key === key && !searching} onclick={() => show(b.key)}>{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
-        {/each}
-      </nav>
-      {#if more.length}<button type="button" class={["more", moreOpen && "on"]} popovertarget="folders">{moreOpen?.name ?? "More"}<Icon name="down" /></button>{/if}
-      <div id="folders" popover>
+      {#if now.accounts === "menu"}{@render chooser()}{:else}<h1>{me?.name ?? "All inboxes"}</h1>{/if}
+      {#if now.folders === "tabs"}
+        <nav class="tabs" aria-label="Folders">
+          {#each main as b (b.key)}
+            <button type="button" aria-current={b.key === key && !searching} onclick={() => show(b.key)}>{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
+          {/each}
+        </nav>
+        {#if more.length}<button type="button" class={["more", moreOpen && "on"]} popovertarget="folders">{moreOpen?.name ?? "More"}<Icon name="down" /></button>{/if}
+      {/if}
+      <div id="folders" class="menu" popover>
         {#each more as b (b.key)}
           <button type="button" aria-current={b.key === key} popovertarget="folders" popovertargetaction="hide" onclick={() => show(b.key)}>
-            <Icon name={b.role ? "junk" : "folder"} />{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
+            <Icon name={folderIcon(b.key)} />{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
         {/each}
       </div>
       <span class="gap"></span>
       <label class="find"><Icon name="search" /><input bind:this={box} bind:value={q} oninput={() => seek()} onkeydown={(e) => { if (["Enter", "ArrowDown"].includes(e.key) && list.ids[0]) { e.preventDefault(); e.stopPropagation(); current ??= list.ids[0]; messages?.reveal(current, true); if (e.key === "Enter") open = true; } }}
-        type="search" placeholder={me && several ? `Search ${me.name}` : "Search mail"} aria-label="Search mail" title="Search (/)" autocomplete="off" spellcheck="false" /></label>
+        type="search" placeholder={me && several ? `Search ${me.name}` : "Search mail"} aria-label="Search mail" title={tip("Search", "search")} autocomplete="off" spellcheck="false" /></label>
       <span class="sr" role="status">{syncing ? "Checking for mail" : ""}</span>
       <button type="button" class={["ib", syncing && "spin"]} title={syncing ? "Checking for mail…" : "Check for mail (F5)"} aria-label="Check for mail" onclick={refresh}><Icon name="refresh" /></button>
-      <button type="button" class="ib" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onclick={() => ask("keys")}><Icon name="keys" /></button>
-      <button type="button" class="ib" title="Signatures and undo send" aria-label="Signatures and undo send" onclick={() => ask("writing")}><Icon name="gear" /></button>
+      <button type="button" class="ib" title={tip("Keyboard shortcuts", "keys")} aria-label="Keyboard shortcuts" onclick={() => ask("keys")}><Icon name="keys" /></button>
+      <button type="button" class="ib" title="Customize" aria-label="Customize" aria-expanded={customizing} onclick={() => (customizing = !customizing)}><Icon name="gear" /></button>
       <button type="button" class="ib" title="Account" aria-label="Account" onclick={() => ask("account")}><Icon name="user" /></button>
-      <button type="button" class="tb main" title="Write a message (C)" onclick={compose}><Icon name="pen" />Write</button>
+      <button type="button" class="tb main" title={tip("Write a message", "write")} onclick={compose}><Icon name="pen" />Write</button>
     </div>
-    <nav class="rail" aria-label="Accounts">
-      {#if several}
-        {const n = $derived([...unread.values()].reduce((a, b) => a + b, 0))}
-        <button type="button" class="every" title="All accounts (Ctrl 1)" aria-current={!account} onclick={() => show("inbox", 0)}>
-          <span class="badge"><Icon name="inbox" /></span>
-          {#if n}<sup>{n > 99 ? "99+" : n}</sup>{/if}
-          <span class="name">All</span>
-        </button>
-      {/if}
-      {#each accounts as a, i (a.id)}
-        {const n = $derived(unread.get(a.id) ?? 0)}
-        <button type="button" class="c{a.color}" title="{a.email} (Ctrl {i + (several ? 2 : 1)})" aria-current={a.id === account} onclick={() => show("inbox", a.id)}>
-          <span class="badge">{initials(a.name)[0]}</span>
-          {#if a.status.fail?.kind === "auth"}<sup title="Sign in again">!</sup>{:else if n}<sup>{n > 99 ? "99+" : n}</sup>{/if}
-          <span class="name">{a.name}</span>
-        </button>
-      {/each}
-      <button type="button" class="ib" title="Add account" aria-label="Add account" onclick={add}><Icon name="plus" /></button>
-    </nav>
+    {#if now.accounts !== "menu" || now.folders !== "tabs"}
+      <div class={["side", now.accounts === "list" && now.folders === "names" && "join"]}>
+        {#if now.accounts !== "menu"}{@render chooser()}{/if}
+        {#if now.folders !== "tabs"}<Folders mode={now.folders} {main} {more} key={searching ? "" : key} show={(k) => show(k)} />{/if}
+      </div>
+    {/if}
     <div class="banners" role="status">
       {#if restored}
         <div class="banner">
@@ -564,12 +583,13 @@
       </section>
       <section class="panel read" aria-label="Open message">
         {#if open && current !== null}
-          <Reader id={current} talk={searching ? `m${current}` : `t${thread}`} {version} line={lines.get(current)} owner={several ? find(lines.get(current)?.account) : undefined} bind:shown={reading} {reply} {act} {trash} {say} back={() => { open = false; if (current !== null) messages?.reveal(current, true); }} />
+          <Reader id={current} talk={searching ? `m${current}` : `t${thread}`} {version} line={lines.get(current)} owner={several ? find(lines.get(current)?.account) : undefined} bind:shown={reading} {single} at={list.ids.indexOf(current) + 1} of={list.ids.length} {go} {reply} {act} {trash} {say} back={() => { open = false; if (current !== null) messages?.reveal(current, true); }} />
         {:else}
-          <div class="empty"><h2>No message open</h2><p>Pick one from the list, or press J and K to move through it.</p></div>
+          <div class="empty"><h2>No message open</h2><p>Pick one from the list, or press {keyOf("next").toUpperCase()} and {keyOf("prev").toUpperCase()} to move through it.</p></div>
         {/if}
       </section>
     </main>
+    {#if customizing}<Customize {accounts} close={() => (customizing = false)} {ask} {say} />{/if}
   </div>
   {#if writing}
     <Composer bind:this={composer} {...writing} {accounts} close={() => (writing = null)} {say} />
@@ -577,13 +597,11 @@
 {/if}
 
 {#if dialog}
-  <dialog bind:this={modal} class={dialog} oncancel={(e) => { if (dialog === "quit" && busy) e.preventDefault(); }} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", writing: "Writing", quit: "Close Talaria", erase: "Delete forever" }[dialog]}>
+  <dialog bind:this={modal} class={dialog} oncancel={(e) => { if (dialog === "quit" && busy) e.preventDefault(); }} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", writing: "Signatures", quit: "Close Talaria", erase: "Delete forever" }[dialog]}>
     {#if dialog === "keys"}
-      <h2>Keyboard shortcuts</h2>
-      <ul class="keys">{#each KEYS as [k, what]}<li>{what}<kbd>{k}</kbd></li>{/each}</ul>
-      <div class="actions"><button type="button" class="tb" onclick={() => modal?.close()}>Close</button></div>
+      <Keys close={() => modal?.close()} />
     {:else if dialog === "writing"}
-      <WritingSettings accounts={accounts ?? []} {account} close={() => modal?.close()} />
+      <Signatures accounts={accounts ?? []} {account} close={() => modal?.close()} />
     {:else if dialog === "quit"}
       {#if busy}
         <h2>Sending…</h2>
@@ -677,7 +695,7 @@
 </div>
 
 <style>
-  .app { height: 100%; display: grid; grid-template: auto auto minmax(0, 1fr) / auto minmax(0, 1fr); grid-template-areas: "bar bar" "rail banners" "rail main"; padding: 0 0.5rem 0.5rem; }
+  .app { height: 100%; display: grid; grid-template: auto auto minmax(0, 1fr) / auto minmax(0, 1fr) auto; grid-template-areas: "bar bar bar" "side banners custom" "side main custom"; padding: 0 0.5rem 0.5rem; }
   .bar { grid-area: bar; display: flex; align-items: center; gap: 0.35rem; padding: 0.5rem 0.2rem; }
   h1 { max-width: 14rem; padding: 0 0.7rem 0 0.5rem; font-size: 1.12rem; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tabs { display: flex; gap: 0.1rem; overflow-x: auto; scrollbar-width: none; padding: 3px; }
@@ -687,11 +705,8 @@
   .tabs .n { color: var(--accent); }
   .more { gap: 0.2rem; anchor-name: --more; }
   .more :global(.i) { width: 1.1rem; height: 1.1rem; }
-  #folders { position-anchor: --more; inset: auto; top: anchor(bottom); left: anchor(left); margin: 0.3rem 0 0; width: 15rem; max-height: 60vh; overflow-y: auto; padding: 0.4rem; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); color: var(--ink); box-shadow: 0 16px 48px #0000003d; }
-  #folders button { display: flex; align-items: center; gap: 0.7rem; width: 100%; padding: 0.45rem 0.7rem; border: 0; border-radius: var(--r); background: none; text-align: left; overflow-wrap: anywhere; }
-  #folders button:hover { background: var(--hover); }
-  #folders button[aria-current="true"] { background: var(--pick); font-weight: 650; }
-  #folders .n { margin-left: auto; }
+  #folders { position-anchor: --more; top: anchor(bottom); left: anchor(left); margin-top: 0.3rem; width: 15rem; }
+  .folders-icons #folders { top: anchor(top); left: anchor(right); }
   .find { display: flex; align-items: center; gap: 0.5rem; flex: 0 1 16rem; min-width: 9rem; padding: 0 0.7rem; border-radius: var(--r); background: var(--bg); color: var(--dim); }
   .find:focus-within { outline: 2px solid var(--accent); }
   .find input { flex: 1; height: 2.4rem; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); }
@@ -704,15 +719,11 @@
   .people span { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
   .every-field { margin: 1rem 0; }
   .bar .tb { margin-left: 0.4rem; flex: none; }
-  .rail { grid-area: rail; display: flex; flex-direction: column; align-items: center; gap: 0.4rem; width: 4.7rem; margin-right: 0.5rem; padding: 4px; overflow-y: auto; scrollbar-width: none; }
-  .rail > .ib { width: 2.7rem; height: 2.7rem; justify-items: center; padding: 0; color: var(--dim); }
-  .rail button:not(.ib) { position: relative; display: grid; justify-items: center; gap: 0.2rem; width: 100%; padding: 0.35rem 0; border: 0; border-radius: var(--r); background: none; color: var(--dim); font-size: 0.87rem; flex: none; }
-  .every { --me: light-dark(#43474f, #d3d6dd); }
-  .badge { display: grid; place-items: center; width: 2.7rem; height: 2.7rem; margin: 4px; border-radius: 14px; font-weight: 650; font-size: 1.1rem; background: var(--me); color: light-dark(#fff, #15161a); }
-  .name { max-width: 100%; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
-  .rail button[aria-current="true"] { color: var(--ink); font-weight: 650; }
-  .rail button[aria-current="true"] .badge { box-shadow: 0 0 0 2px var(--tone), 0 0 0 4px var(--me); }
-  sup { position: absolute; top: 0.1rem; right: 0.35rem; min-width: 1.35rem; height: 1.35rem; padding: 0 0.3rem; border-radius: 9px; background: var(--ink); color: var(--bg); box-shadow: 0 0 0 2px var(--tone); font-size: 0.87rem; line-height: 1.35rem; font-weight: 650; text-align: center; }
+  .side { grid-area: side; display: flex; gap: 0.3rem; min-height: 0; margin-right: 0.5rem; }
+  .join { flex-direction: column; gap: 0.9rem; }
+  .join > :global(nav) { flex: 0 1 auto; }
+  .app > :global(aside) { grid-area: custom; }
+  .bar .ib[aria-expanded="true"] { background: var(--bg); }
   .banners { grid-area: banners; }
   .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; margin-bottom: 0.5rem; padding: 0.5rem 0.6rem 0.5rem 1rem; border-radius: var(--r); background: var(--warn); color: var(--warnink); }
   .banner span { flex: 1 1 16rem; overflow-wrap: anywhere; }
@@ -724,23 +735,19 @@
   .skel { display: grid; gap: 0.9rem; padding: 1rem; }
   .skel i { height: 2.6rem; border-radius: var(--r); background: var(--hover); animation: pulse 1.2s ease-in-out infinite alternate; }
   @keyframes pulse { to { opacity: 0.45; } }
-  .keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.2rem 2rem; }
-  .keys li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.25rem 0; }
-  kbd { min-width: 1.7rem; padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 4px; text-align: center; font: inherit; white-space: nowrap; }
   dialog p + p { margin-top: 0.7rem; }
   dialog .bad { margin-top: 0.7rem; }
   .low { position: fixed; left: 50%; bottom: 1.2rem; z-index: 30; translate: -50%; display: grid; justify-items: center; gap: 0.5rem; width: max-content; max-width: min(36rem, calc(100vw - 32px)); pointer-events: none; }
   .toast:empty { display: none; }
-  .toast { max-width: 100%; padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translateY(12px); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
+  .toast { max-width: 100%; padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translateY(calc(12px * var(--rise))); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
   .drop { position: fixed; inset: 0.5rem; z-index: 40; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); font-size: 1.3rem; font-weight: 650; }
   .toast.up { opacity: 1; transform: none; }
-  dialog.writing { width: min(38rem, calc(100vw - 24px)); }
+  dialog:is(.writing, .keys) { width: min(38rem, calc(100vw - 24px)); }
+  .mail-below main { grid-template: minmax(0, 2fr) minmax(0, 3fr) / minmax(0, 1fr); }
+  .mail-full main { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+  .mail-full .panel { grid-area: 1 / 1; }
+  .mail-full:not(.open) .read, .mail-full.open .mid { visibility: hidden; }
   @media (max-width: 1000px) {
-    main { grid-template-columns: minmax(0, 1fr); }
-    .panel { grid-area: 1 / 1; }
-    .read { visibility: hidden; }
-    .open .read { visibility: visible; }
-    .open .mid { visibility: hidden; }
     .bar { flex-wrap: wrap; }
     .find { flex: 1 1 9rem; }
     .bar > .gap { display: none; }

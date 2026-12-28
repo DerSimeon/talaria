@@ -1,4 +1,4 @@
-import type { Draft, Origin, Person, QuoteOf } from "./api";
+import type { Draft, Entry, Origin, Person, QuoteOf } from "./api";
 
 const DAY = 86_400_000;
 const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -46,6 +46,30 @@ export function links(text: string) {
   }
   out.push({ text: text.slice(at) });
   return out;
+}
+
+export type Folder = { name: string; folders: Folder[]; files: { index: number; name: string; size: number }[] };
+/** An archive only lists paths. Folders may be missing or come after their files. */
+export function tree(entries: Entry[]): Folder {
+  const root: Folder = { name: "", folders: [], files: [] };
+  const known = new Map([["", root]]);
+  const at = (path: string): Folder => {
+    const there = known.get(path);
+    if (there) return there;
+    const cut = path.lastIndexOf("/");
+    const made: Folder = { name: path.slice(cut + 1), folders: [], files: [] };
+    known.set(path, made);
+    at(path.slice(0, Math.max(0, cut))).folders.push(made);
+    return made;
+  };
+  for (const e of entries) {
+    if (e.folder) { at(e.path); continue; }
+    const cut = e.path.lastIndexOf("/");
+    at(e.path.slice(0, Math.max(0, cut))).files.push({ index: e.index, name: e.path.slice(cut + 1), size: e.size });
+  }
+  const byName = new Intl.Collator(undefined, { numeric: true });
+  for (const f of known.values()) for (const list of [f.folders, f.files]) list.sort((a, b) => byName.compare(a.name, b.name));
+  return root;
 }
 
 const written = (p: Person) => (p.name ? `"${p.name.replace(/["\\]/g, "")}" <${p.addr}>` : p.addr);

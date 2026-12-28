@@ -3,6 +3,7 @@
   import type { Account, Action, Line, List } from "./api";
   import { group, initials, label, tone, when } from "./format";
   import Icon from "./Icon.svelte";
+  import { fit, look, QUICK, rowHeight, tip, type Quick } from "./look.svelte";
 
   type Props = {
     list: List;
@@ -20,8 +21,9 @@
   };
   let { list, lines, picked, current, outgoing, owner, need, open, act, trash }: Props = $props();
 
-  const ROW = 58;
-  const HEAD = 38;
+  const ROW = $derived(rowHeight());
+  const HEAD = $derived(Math.round((38 * +look.size) / 15));
+  const one = $derived(fit().rows === "one");
   let top = $state(0);
   let height = $state(600);
   let box: HTMLElement;
@@ -73,17 +75,83 @@
     else if (y + ROW + 8 > box.scrollTop + height) box.scrollTop = y + ROW + 8 - height;
     if (focus) requestAnimationFrame(() => box.querySelector<HTMLElement>(`[data-id="${id}"] .hit`)?.focus({ preventScroll: true }));
   }
-  const toggle = (id: number) => void (picked.has(id) ? picked.delete(id) : picked.add(id));
+  /** With Shift, everything since the last one that was picked. */
+  let last: number | null = null;
+  function toggle(id: number, range: boolean) {
+    const [a, b] = [last === null ? -1 : list.ids.indexOf(last), list.ids.indexOf(id)];
+    if (range && a >= 0) for (const x of list.ids.slice(Math.min(a, b), Math.max(a, b) + 1)) picked.add(x);
+    else if (picked.has(id)) picked.delete(id);
+    else picked.add(id);
+    last = id;
+  }
+
+  const DO: Record<Quick, (m: Line) => void> = {
+    archive: (m) => act([m.id], "archive"),
+    trash: (m) => trash([m.id]),
+    read: (m) => act([m.id], m.seen ? "unread" : "read"),
+    star: (m) => act([m.id], m.flagged ? "unstar" : "star"),
+  };
+  const nameOf = (q: Quick, m: Line) => (q === "read" ? (m.seen ? "Mark as unread" : "Mark as read") : q === "star" && m.flagged ? "Remove star" : QUICK[q].name);
+
+  // ---- swiping, with a finger, a pen or a touchpad
+  const FAR = 90;
+  let swipe = $state<{ id: number; dx: number } | null>(null);
+  const swiped = $derived(swipe && Math.abs(swipe.dx) > 4 ? (swipe.dx > 0 ? look.swipeRight : look.swipeLeft) : "none");
+  let from: { id: number; x: number; y: number } | null = null;
+  let quiet = 0;
+  /** A swipe ends in a click, which must not open the message. */
+  let swallow = false;
+  const rowAt = (e: Event) => { const id = (e.target as Element).closest<HTMLElement>(".row")?.dataset.id; return id ? +id : null; };
+  function move(id: number, dx: number) {
+    const what = dx > 0 ? look.swipeRight : look.swipeLeft;
+    swipe = { id, dx: what === "none" ? 0 : Math.max(-160, Math.min(160, dx)) };
+  }
+  function drop() {
+    const [s, m] = [swipe, swipe && lines.get(swipe.id)];
+    const what = swiped;
+    [swipe, from] = [null, null];
+    if (s && m && what !== "none" && Math.abs(s.dx) >= FAR) DO[what](m);
+  }
+  function down(e: PointerEvent) {
+    const id = rowAt(e);
+    swallow = false;
+    from = e.pointerType !== "mouse" && id !== null ? { id, x: e.clientX, y: e.clientY } : null;
+  }
+  function drag(e: PointerEvent) {
+    if (!from) return;
+    const dx = e.clientX - from.x;
+    if (!swipe) {
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(e.clientY - from.y)) return;
+      box.setPointerCapture(e.pointerId);
+      swallow = true;
+    }
+    move(from.id, dx);
+  }
+  function wheel(e: WheelEvent) {
+    if (e.shiftKey || e.ctrlKey || from || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    const id = swipe?.id ?? rowAt(e);
+    if (id === null) return;
+    move(id, (swipe?.dx ?? 0) - e.deltaX);
+    clearTimeout(quiet);
+    quiet = window.setTimeout(drop, 130);
+  }
 </script>
 
-<div class="list" bind:this={box} bind:clientHeight={height} onscroll={() => (top = box.scrollTop)}>
+<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+<div class={["list", one && "one", !look.faces && "plain"]} style:--row="{ROW}px" bind:this={box} bind:clientHeight={height} onscroll={() => (top = box.scrollTop)}
+  onpointerdown={down} onpointermove={drag} onpointerup={drop} onpointercancel={() => { swipe = from = null; }} onwheel={wheel} onclickcapture={(e) => { if (swallow) { e.stopPropagation(); swallow = false; } }}>
   <div class={["all", picked.size > 0 && "picking"]} style:height="{total + 80}px">
     {#each near.heads as h (h.name)}
       <h2 style:transform="translateY({h.top}px)">{h.name}</h2>
     {/each}
+    {#if swipe && swiped !== "none"}
+      {const y = $derived(near.rows.find((r) => r.id === swipe?.id)?.y ?? 0)}
+      <div class={["under", swipe.dx < 0 && "left", Math.abs(swipe.dx) >= FAR && "far"]} style:transform="translateY({y}px)" aria-hidden="true"><Icon name={QUICK[swiped].icon} />{swiped === "read" ? (lines.get(swipe.id)?.seen ? "Unread" : "Read") : QUICK[swiped].name}</div>
+    {/if}
     {#each near.rows as { id, y } (id)}
       {const m = $derived(lines.get(id))}
-      <div class={["row", { unread: m && !m.seen, cur: id === current, sel: picked.has(id) }]} data-id={id} style:transform="translateY({y}px)">
+      <div class={["row", { unread: m && !m.seen, cur: id === current, sel: picked.has(id), moving: swipe?.id === id }]} data-id={id} style:transform="translateY({y}px)" style:translate={swipe?.id === id ? `${swipe.dx}px` : null}>
         {#if m}
           {const who = $derived(outgoing ? m.to || "No recipient" : label(m.from))}
           {const from = $derived(owner(m))}
@@ -92,20 +160,19 @@
             aria-label="{m.seen ? '' : 'Unread. '}{outgoing ? 'To ' : ''}{who}: {m.subject || 'No subject'}. {when(m.date)}{m.count > 1 ? `. ${m.count} messages` : ''}{from ? `. ${from.name}` : ''}"
             onclick={() => open(id)}></button>
           <span class="face t{tone(who)}" aria-hidden="true">{initials(who)}</span>
-          <button type="button" class="tick" role="checkbox" aria-checked={picked.has(id)} aria-label="Select {m.subject}" tabindex="-1" onclick={() => toggle(id)}><Icon name="check" /></button>
-          <span class="who">{#if from}<i class="dot c{from.color}" title={from.name}></i>{/if}<span>{who}</span>{#if m.count > 1}<small>{m.count}</small>{/if}</span>
+          <button type="button" class="tick" role="checkbox" aria-checked={picked.has(id)} aria-label="Select {m.subject}" tabindex="-1" onclick={(e) => toggle(id, e.shiftKey)}><Icon name="check" /></button>
+          <span class="who">{#if from && !one}<i class="dot c{from.color}" title={from.name}></i>{/if}<span>{who}</span>{#if m.count > 1}<small>{m.count}</small>{/if}</span>
           <time>{when(m.date)}</time>
-          <span class="sub"><b>{m.subject || "No subject"}</b> {m.snippet}</span>
+          <span class="sub"><b>{m.subject || "No subject"}</b>{#if look.snip} {m.snippet}{/if}</span>
           <span class="end">
+            {#if from && one}<span class="tag"><i class="dot c{from.color}"></i><span>{from.name}</span></span>{/if}
             {#if m.answered}<Icon name="reply" />{/if}
             {#if m.files}<Icon name="clip" />{/if}
             {#if m.flagged}<span class="star"><Icon name="star" /></span>{/if}
           </span>
-          <span class="quick">
-            <button type="button" class="ib" title="Archive (E)" aria-label="Archive" tabindex="-1" onclick={() => act([id], "archive")}><Icon name="archive" /></button>
-            <button type="button" class="ib" title="Delete (#)" aria-label="Delete" tabindex="-1" onclick={() => trash([id])}><Icon name="trash" /></button>
-            <button type="button" class="ib" title="{m.seen ? 'Mark as unread' : 'Mark as read'} (U)" aria-label={m.seen ? "Mark as unread" : "Mark as read"} tabindex="-1" onclick={() => act([id], m.seen ? "unread" : "read")}><Icon name="mail" /></button>
-          </span>
+          {#if look.hover.length}<span class="quick">
+            {#each look.hover as q (q)}<button type="button" class="ib" title={tip(nameOf(q, m), QUICK[q].key)} aria-label={nameOf(q, m)} tabindex="-1" onclick={() => DO[q](m)}><Icon name={QUICK[q].icon} /></button>{/each}
+          </span>{/if}
         {/if}
       </div>
     {/each}
@@ -113,11 +180,11 @@
 </div>
 
 <style>
-  .list { height: 100%; overflow-y: auto; padding: 0 0.4rem; }
+  .list { height: 100%; overflow: hidden auto; padding: 0 0.4rem; touch-action: pan-y; overscroll-behavior: contain; }
   .all { position: relative; }
-  h2 { position: absolute; inset: 0 0 auto; height: 38px; padding: 0.75rem 0.7rem 0; font-size: 0.93rem; line-height: 1.4; font-weight: 600; color: var(--dim); }
-  h2, .row { transition: transform 180ms var(--ease); }
-  .row { position: absolute; inset: 0 0 auto; height: 58px; display: grid; grid-template: "f who time" 1.5rem "f sub end" 1.5rem / 2.3rem minmax(0, 1fr) auto; align-content: center; align-items: center; gap: 0 0.75rem; padding: 0 0.7rem; border-radius: var(--r); }
+  h2 { position: absolute; inset: 0 0 auto; height: 2.533rem; padding: 0.75rem 0.7rem 0; font-size: 0.93rem; line-height: 1.4; font-weight: 600; color: var(--dim); }
+  h2, .row { transition: transform var(--slide) var(--ease); }
+  .row { position: absolute; inset: 0 0 auto; height: var(--row); display: grid; grid-template: "f who time" 1.5rem "f sub end" 1.5rem / 2.3rem minmax(0, 1fr) auto; align-content: center; align-items: center; gap: 0 0.75rem; padding: 0 0.7rem; border-radius: var(--r); }
   .row:hover { background: var(--hover); }
   .row.cur, .row.sel { background: var(--pick); }
   .row > :not(.hit) { pointer-events: none; }
@@ -146,4 +213,18 @@
   .quick { position: absolute; right: 0.4rem; bottom: 0.25rem; display: flex; opacity: 0; background: var(--sheet); border-radius: var(--r); box-shadow: 0 0 0 1px var(--line); }
   .row:hover .quick { opacity: 1; }
   .quick .ib { width: 2.1rem; height: 1.9rem; }
+  /* One line per message where the list has the whole width. */
+  .one .row { grid-template: "f who sub end time" / 1.9rem 11rem minmax(0, 1fr) auto 3.6rem; }
+  .one .face { width: 1.9rem; height: 1.9rem; }
+  .one .row:hover .end { visibility: hidden; }
+  .one .quick { right: 4.6rem; bottom: auto; }
+  .tag { display: inline-flex; align-items: center; gap: 0.4rem; max-width: 9rem; font-size: 0.93rem; }
+  .tag span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plain .face { display: none; }
+  .plain .row { padding-left: 0.5rem; grid-template-columns: 1.25rem minmax(0, 1fr) auto; }
+  .plain.one .row { grid-template-columns: 1.25rem 11rem minmax(0, 1fr) auto 3.6rem; }
+  .row.moving { background: var(--bg); transition: none; z-index: 1; }
+  .under { position: absolute; inset: 0 0 auto; height: var(--row); display: flex; align-items: center; gap: 0.6rem; padding: 0 1rem; border-radius: var(--r); background: var(--soft); color: var(--dim); font-weight: 600; }
+  .under.left { flex-direction: row-reverse; }
+  .under.far { background: var(--accent); color: var(--on); }
 </style>

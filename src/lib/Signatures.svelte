@@ -6,7 +6,6 @@
 
   let { accounts, account, close }: { accounts: Account[]; account: number; close: () => void } = $props();
 
-  let undo = $state(10);
   let all = $state.raw<Signature[]>([]);
   let whose = $state(untrack(() => account || accounts[0]!.id));
   let editing = $state<Signature | null>(null);
@@ -16,7 +15,7 @@
   const mine = $derived(all.filter((s) => s.account === whose));
   const oops = (e: unknown) => { error = reason(e); };
   const load = async () => (all = await api.signatures());
-  onMount(() => void Promise.all([load(), api.prefs().then((p) => (undo = p.undo_secs))]).catch(oops));
+  onMount(() => void load().catch(oops));
 
   const uses = (s: Signature) => (s.for_new && s.for_reply ? "New messages and replies" : s.for_new ? "New messages" : s.for_reply ? "Replies" : "When you pick it");
   function edit(s?: Signature) {
@@ -80,12 +79,7 @@
     </div>
   </form>
 {:else}
-  <h2>Writing</h2>
-  <label class="field"><span>Undo send</span>
-    <select value={undo} onchange={(e) => { undo = +e.currentTarget.value; api.setPref("undo_secs", undo).catch(oops); }}>
-      <option value={0}>Off</option>{#each [5, 10, 20, 30, 60] as s}<option value={s}>{s} seconds</option>{/each}</select>
-    <small>{undo ? "Messages wait this long before they leave, so you can take them back." : "Messages leave at once and cannot be taken back."}</small></label>
-  <h3>Signatures</h3>
+  <h2>Signatures</h2>
   {#if accounts.length > 1}
     <label class="field"><span class="sr">Account</span><select bind:value={whose}>{#each accounts as a (a.id)}<option value={a.id}>{a.email}</option>{/each}</select></label>
   {/if}
@@ -106,7 +100,6 @@
 
 <style>
   h2 { font-size: 1.15rem; margin-bottom: 0.8rem; }
-  h3 { margin: 1.4rem 0 0.6rem; font-size: 1rem; }
   .box { display: flex; height: 17rem; margin: 1rem 0; border: 1px solid light-dark(#85888f, #7b7f88); border-radius: var(--r); overflow: hidden; }
   .tick { margin-top: 0.5rem; }
   .bad { margin-top: 0.7rem; }

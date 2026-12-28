@@ -10,9 +10,12 @@ mod error;
 mod imap;
 mod login;
 mod message;
+mod notify;
 mod oauth;
 mod pop3;
+mod preview;
 mod profile;
+mod remote;
 mod smtp;
 mod store;
 mod tls;
@@ -26,6 +29,7 @@ use engine::{Action, Engine, FileView, Left, Quit, QuoteOf, Refused, Status, Wri
 use error::{Fail, Result};
 use login::Keys;
 use oauth::Tokens;
+use preview::{Shown, Spec, Viewer};
 use profile::{Preview, Profile};
 use serde::Serialize;
 use store::{Box as MailBox, Draft, Line, List, Settings, Signature, Waiting};
@@ -636,12 +640,50 @@ async fn quit(app: AppHandle, core: Core<'_>, how: Quit) -> Result<Left> {
     Ok(left)
 }
 
+// ---- attachments
+
+#[tauri::command]
+async fn show_file(core: Core<'_>, viewer: State<'_, Viewer>, file: Spec) -> Result<Shown> {
+    let found = viewer.get(&core, &file).await?;
+    tauri::async_runtime::spawn_blocking(move || preview::show(&found))
+        .await
+        .map_err(|_| Fail::other("This file could not be shown."))?
+}
+
+/// For PDF, which is drawn by the interface.
+#[tauri::command]
+async fn file_bytes(
+    core: Core<'_>,
+    viewer: State<'_, Viewer>,
+    file: Spec,
+) -> Result<tauri::ipc::Response> {
+    let found = viewer.get(&core, &file).await?;
+    Ok(tauri::ipc::Response::new(found.bytes.clone()))
+}
+
+#[tauri::command(async)]
+fn close_file(viewer: State<Viewer>) {
+    viewer.close();
+}
+
+#[tauri::command]
+async fn message_html(core: Core<'_>, id: i64, images: bool) -> Result<String> {
+    let raw = core.raw(id).await?;
+    let prefix = images.then(remote::prefix);
+    message::html_page(id, &raw, prefix.as_deref())
+        .ok_or_else(|| Fail::other("This message is damaged and cannot be shown."))
+}
+
 /// Returns false when the user closes the dialog.
 #[tauri::command]
-async fn save_attachment(app: AppHandle, core: Core<'_>, id: i64, index: usize) -> Result<bool> {
-    let raw = core.raw(id).await?;
-    let (name, bytes) = message::attachment(&raw, index)
-        .ok_or_else(|| Fail::other("This attachment could not be read."))?;
+async fn save_file(
+    app: AppHandle,
+    core: Core<'_>,
+    viewer: State<'_, Viewer>,
+    file: Spec,
+) -> Result<bool> {
+    let found = viewer.get(&core, &file).await?;
+    let name = found.name.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -654,7 +696,7 @@ async fn save_attachment(app: AppHandle, core: Core<'_>, id: i64, index: usize) 
     };
     let path = path.into_path().map_err(|e| Fail::other(e.to_string()))?;
     let unsaved = |e: std::io::Error| Fail::other(format!("The file could not be saved: {e}"));
-    std::fs::write(&path, bytes).map_err(unsaved)?;
+    std::fs::write(&path, &found.bytes).map_err(unsaved)?;
     mark_as_from_internet(&path);
     Ok(true)
 }
@@ -681,45 +723,164 @@ fn open_link(app: AppHandle, url: Url) {
     open_outside(&app, &url);
 }
 
-/// Serves message HTML to the reader's frame: /<id>, /<id>?images=1 and /<id>/cid/<hex>. The editor
-/// gets the pictures of a draft from /draft/<file>.
-async fn page(core: &Engine, req: &Request<Vec<u8>>) -> Option<(String, Vec<u8>)> {
-    let mut parts = req.uri().path().trim_start_matches('/').split('/');
-    let first = parts.next()?;
-    if first == "draft" {
-        return core.picture(parts.next()?.parse().ok()?);
-    }
-    let id = first.parse().ok()?;
-    let raw = core.raw(id).await.ok()?;
-    match (parts.next(), parts.next()) {
-        (Some("cid"), Some(cid)) => message::inline_image(&raw, &message::decode(cid)?),
-        (None, _) => Some((
-            "text/html; charset=utf-8".into(),
-            message::html_page(id, &raw)?.into_bytes(),
-        )),
+/// What the mail: scheme answers with. `part` is the position of the body in the whole file.
+struct Page {
+    kind: String,
+    body: Vec<u8>,
+    part: Option<(usize, usize)>,
+}
+
+/// Serves pictures and players: /<id>/cid/<hex> from the text of a message, /draft/<file> for the
+/// editor, /file/<id>/<index>/<path> for previews and /remote/<token>/<hex> from the internet.
+async fn page(app: &AppHandle, req: &Request<Vec<u8>>) -> Option<Page> {
+    let core = app.state::<Arc<Engine>>().inner().clone();
+    let parts: Vec<&str> = req
+        .uri()
+        .path()
+        .trim_start_matches('/')
+        .split('/')
+        .collect();
+    let whole = |(kind, body)| Page {
+        kind,
+        body,
+        part: None,
+    };
+    match parts[..] {
+        ["draft", file] => core.picture(file.parse().ok()?).map(whole),
+        ["remote", token, url] if token == remote::token() => {
+            remote::picture(&message::decode(url)?).await.map(whole)
+        }
+        ["file", id, index, path] => {
+            let path = path.split('.').filter(|p| !p.is_empty());
+            let spec = Spec {
+                id: id.parse().ok()?,
+                index: index.parse().ok()?,
+                path: path.map(|p| p.parse().ok()).collect::<Option<_>>()?,
+            };
+            let file = app.state::<Viewer>().get(&core, &spec).await.ok()?;
+            let kind = preview::media(&file)?.to_owned();
+            let asked = req.headers().get("range").and_then(|v| v.to_str().ok());
+            let Some((from, to)) = asked.and_then(|r| preview::range(r, file.bytes.len())) else {
+                return Some(whole((kind, file.bytes.clone())));
+            };
+            Some(Page {
+                kind,
+                body: file.bytes[from..to].to_vec(),
+                part: Some((from, file.bytes.len())),
+            })
+        }
+        [id, "cid", cid] => {
+            let raw = core.raw(id.parse().ok()?).await.ok()?;
+            message::inline_image(&raw, &message::decode(cid)?).map(whole)
+        }
         _ => None,
     }
 }
 
-fn respond(found: Option<(String, Vec<u8>)>, images: bool) -> Response<Vec<u8>> {
-    let remote = if images { " https: http:" } else { "" };
-    let policy = format!(
-        "default-src 'none'; img-src data: mail: http://mail.localhost{remote}; style-src 'unsafe-inline'; \
-         sandbox allow-popups; form-action 'none'; base-uri 'none'"
-    );
-    let (status, (kind, body)) = match found {
-        Some(f) => (200, f),
-        None => (404, ("text/plain".into(), Vec::new())),
+fn respond(found: Option<Page>) -> Response<Vec<u8>> {
+    let status = match &found {
+        Some(p) if p.part.is_some() => 206,
+        Some(_) => 200,
+        None => 404,
     };
-    Response::builder()
+    let page = found.unwrap_or_else(|| Page {
+        kind: "text/plain".into(),
+        body: Vec::new(),
+        part: None,
+    });
+    let mut answer = Response::builder()
         .status(status)
-        .header("Content-Type", kind)
-        .header("Content-Security-Policy", policy)
+        .header("Content-Type", page.kind)
+        // For whoever opens such an address as a page: nothing in it may load or run.
+        .header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        )
         .header("X-Content-Type-Options", "nosniff")
-        .header("Referrer-Policy", "no-referrer")
         .header("Cache-Control", "no-store")
-        .body(body)
-        .expect("valid headers")
+        .header("Accept-Ranges", "bytes");
+    if let Some((from, all)) = page.part {
+        let last = from + page.body.len() - 1;
+        answer = answer.header("Content-Range", format!("bytes {from}-{last}/{all}"));
+    }
+    answer.body(page.body).expect("valid headers")
+}
+
+// ---- new mail
+
+/// Says that mail arrived, unless the user is looking at Talaria anyway.
+fn announce(app: &AppHandle, ids: &[i64]) {
+    let core = app.state::<Arc<Engine>>();
+    let window = app.get_webview_window("main");
+    let looking = window.is_some_and(|w| w.is_focused().unwrap_or(false));
+    if looking || saved_look(&core).get("notify") == Some(&false.into()) {
+        return;
+    }
+    let Ok(lines) = store::rows(&core.read(), ids, false) else {
+        return;
+    };
+    let Some(last) = lines.iter().max_by_key(|l| l.date) else {
+        return;
+    };
+    let name = |l: &Line| match l.from.name.as_str() {
+        "" => l.from.addr.clone(),
+        name => name.to_owned(),
+    };
+    let (title, text) = if lines.len() == 1 {
+        let subject = match last.subject.as_str() {
+            "" => "No subject",
+            s => s,
+        };
+        (name(last), subject.to_owned())
+    } else {
+        let mut names: Vec<String> = lines.iter().map(name).collect();
+        names.sort();
+        names.dedup();
+        let more = names.len().saturating_sub(3);
+        names.truncate(3);
+        let rest = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        (
+            format!("{} new messages", lines.len()),
+            format!("From {}{rest}", names.join(", ")),
+        )
+    };
+    let wanted = serde_json::json!({ "account": last.account, "id": last.id });
+    let handle = app.clone();
+    notify::show(&app.config().identifier, &title, &text, move || {
+        if let Some(w) = handle.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        let _ = handle.emit("arrived", wanted.clone());
+    });
+}
+
+// ---- appearance
+
+/// Layout, colours and shortcuts. Only the interface knows what they mean.
+fn saved_look(core: &Engine) -> serde_json::Value {
+    let saved = store::setting(&core.read(), "look").ok().flatten();
+    saved
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[tauri::command(async)]
+fn save_look(core: Core, look: serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let text = serde_json::Value::Object(look).to_string();
+    if text.len() > 20_000 {
+        return Err(Fail::other("These settings are too large to save."));
+    }
+    store::set_setting(&core.db(), "look", &text)
+}
+
+#[tauri::command(async)]
+fn set_color(core: Core, account: i64, color: u8) -> Result<()> {
+    store::set_color(&core.db(), account, color.min(5))
 }
 
 fn main() {
@@ -728,15 +889,15 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("mail", |ctx, req, responder| {
-            let core = ctx.app_handle().state::<Arc<Engine>>().inner().clone();
+            let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
-                let images = req.uri().query() == Some("images=1");
-                responder.respond(respond(page(&core, &req).await, images));
+                responder.respond(respond(page(&app, &req).await));
             });
         })
         .manage(SignIn::default())
         .manage(Importing::default())
         .manage(Closing::default())
+        .manage(Viewer::default())
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(e) => dropped(window.app_handle(), e),
             WindowEvent::CloseRequested { api, .. } => {
@@ -756,9 +917,16 @@ fn main() {
             creds::init()?;
             let handle = app.handle().clone();
             let core = Engine::new(&dir.join("talaria.db"), move |event| {
-                let _ = handle.emit("core", event);
+                if let engine::Event::Arrived { ids } = event {
+                    let app = handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || announce(&app, &ids));
+                } else {
+                    let _ = handle.emit("core", event);
+                }
             })?;
             tauri::async_runtime::block_on(async { core.start() }).map_err(|f| f.message)?;
+            // Known before the first frame, so the window never flashes in the wrong colours.
+            let look = format!("window.__LOOK__ = {};", saved_look(&core));
             app.manage(core);
             let handle = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -766,6 +934,7 @@ fn main() {
                 .inner_size(1200.0, 780.0)
                 .min_inner_size(480.0, 480.0)
                 .data_directory(dir)
+                .initialization_script(look)
                 // Links in mail land here. No window ever opens inside Talaria.
                 .on_new_window(move |url, _| {
                     open_outside(&handle, &url);
@@ -824,7 +993,13 @@ fn main() {
             prefs,
             set_pref,
             quit,
-            save_attachment,
+            show_file,
+            file_bytes,
+            close_file,
+            save_file,
+            message_html,
+            save_look,
+            set_color,
             open_link
         ])
         .run(tauri::generate_context!())

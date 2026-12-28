@@ -62,6 +62,13 @@ export type Signature = { id: number; account: number; name: string; html: strin
 export type Prefs = { undo_secs: number; rich: boolean };
 export type Left = { held: number; going: number; failed: number };
 export type Action = "read" | "unread" | "star" | "unstar" | "archive" | "trash" | "inbox" | "erase";
+/** An attachment, or a file in an archive: path has its position at every level. */
+export type Spec = { id: number; index: number; path: number[] };
+export type Entry = { index: number; path: string; size: number; folder: boolean };
+export type Shown = {
+  name: string; size: number; kind: "image" | "video" | "audio" | "pdf" | "markdown" | "text" | "code" | "zip" | "other";
+  text: string | null; cut: boolean; page: string | null; entries: Entry[]; unsafe_names: number;
+};
 export type CoreEvent =
   | { type: "changed"; account: number }
   | { type: "status"; account: number; status: Status }
@@ -134,7 +141,13 @@ export const api = {
   setPref: (key: "undo_secs" | "rich", value: number) => invoke<void>("set_pref", { key, value }),
   /** Closes Talaria unless something still has to be decided or finished. */
   quit: (how: "ask" | "send" | "keep") => invoke<Left>("quit", { how }),
-  saveAttachment: (id: number, index: number) => invoke<boolean>("save_attachment", { id, index }),
+  /** The HTML of a message, already sanitized, for a frame without scripts. */
+  html: (id: number, images: boolean) => invoke<string>("message_html", { id, images }),
+  showFile: (file: Spec) => invoke<Shown>("show_file", { file }),
+  fileBytes: (file: Spec) => invoke<ArrayBuffer>("file_bytes", { file }),
+  closeFile: () => invoke<void>("close_file"),
+  saveFile: (file: Spec) => invoke<boolean>("save_file", { file }),
+  setColor: (account: number, color: number) => invoke<void>("set_color", { account, color }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
 };
 

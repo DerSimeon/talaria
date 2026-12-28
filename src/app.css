@@ -1,6 +1,10 @@
 /* The Mix design, see DESIGN.md. Every colour is a variable set here. */
 :root {
   color-scheme: light dark;
+  /* Full motion. "Fades only" sets both to zero. */
+  --rise: 1;
+  --slide: 180ms;
+  --font: "Onest Variable";
   /* The colour of the open account, set by one of the classes below. Graphite stands for all. */
   --me: light-dark(#43474f, #d3d6dd);
   --accent: var(--me);
@@ -23,6 +27,14 @@
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   font-size: 15px;
 }
+:root[data-font="system"] { --font: "Segoe UI Variable", "Segoe UI", system-ui; }
+:root[data-font="serif"] { --font: Georgia, "Times New Roman", serif; }
+:root[data-font="wide"] { --font: Verdana, "DejaVu Sans"; }
+.a-graphite { --me: light-dark(#43474f, #d3d6dd); }
+.a-blue { --me: light-dark(#2461c4, #8db8ff); }
+.a-iris { --me: light-dark(#4056c9, #a9b7ff); }
+.a-teal { --me: light-dark(#0b7265, #6fd6c5); }
+.a-rust { --me: light-dark(#b24a0c, #ffb07a); }
 .c0 { --me: light-dark(#2461c4, #8db8ff); }
 .c1 { --me: light-dark(#b24a0c, #ffb07a); }
 .c2 { --me: light-dark(#0b7265, #6fd6c5); }
@@ -34,7 +46,7 @@
 * { box-sizing: border-box; min-width: 0; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent; }
 [hidden] { display: none !important; }
 html, body, #app { height: 100%; }
-body { margin: 0; overflow: hidden; background: var(--tone); color: var(--ink); font: 1rem/1.5 "Onest Variable", "Segoe UI", system-ui, sans-serif; }
+body { margin: 0; overflow: hidden; background: var(--tone); color: var(--ink); font: 1rem/1.5 var(--font), "Segoe UI", system-ui, sans-serif; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.55; }
@@ -73,6 +85,23 @@ dialog::backdrop { background: #0006; }
 dialog h2 { font-size: 1.15rem; margin-bottom: 0.8rem; }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-top: 1.2rem; }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after, ::backdrop { animation: none !important; transition: none !important; } }
+:root[data-motion="off"] :is(*, ::before, ::after, ::backdrop) { animation: none !important; transition: none !important; }
+:root[data-motion="less"] { --rise: 0; --slide: 0ms; }
+/* Side columns with names, for accounts and folders. */
+.names { display: flex; flex-direction: column; gap: 0.1rem; width: 13.5rem; padding: 4px; overflow-y: auto; }
+.names button { display: flex; align-items: center; gap: 0.7rem; min-height: 2.25rem; padding: 0.25rem 0.65rem; border: 0; border-radius: var(--r); background: none; text-align: left; flex: none; }
+.names button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.names button:hover { background: var(--hover); }
+.names button[aria-current="true"] { background: var(--bg); font-weight: 650; }
+.names .i { width: 1.15rem; height: 1.15rem; }
+.names button[aria-current="true"] .i { color: var(--accent); }
+.names .n { margin-left: auto; overflow: visible; }
+.menu { inset: auto; position-try-fallbacks: flip-block; margin: 0; max-height: 60vh; overflow-y: auto; padding: 0.4rem; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); color: var(--ink); box-shadow: 0 16px 48px #0000003d; }
+.menu button { display: flex; align-items: center; gap: 0.7rem; width: 100%; padding: 0.45rem 0.7rem; border: 0; border-radius: var(--r); background: none; text-align: left; overflow-wrap: anywhere; }
+.menu button:hover { background: var(--hover); }
+.menu button[aria-current="true"] { background: var(--pick); }
+.menu .n { margin-left: auto; }
+kbd { min-width: 1.7rem; padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 4px; text-align: center; font: inherit; white-space: nowrap; }
 .tick { display: flex; align-items: flex-start; gap: 0.6rem; }
 .tick input { width: 1.1rem; height: 1.1rem; margin: 0.2rem 0 0; accent-color: var(--accent); flex: none; }
 .tick small { display: block; color: var(--dim); font-size: 0.93rem; }

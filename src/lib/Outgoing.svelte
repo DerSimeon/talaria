@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Waiting } from "./api";
+  import { leave } from "./look.svelte";
 
   type Props = { waiting: Waiting[]; parts: Record<number, number>; undo: (w: Waiting) => void };
   let { waiting, parts, undo }: Props = $props();
@@ -16,12 +17,13 @@
 </script>
 
 {#each waiting as w (w.id)}
-  <div class="out">
+  <div class="out" out:leave>
     {#if w.state === "held"}
       <!-- Read out once. A countdown that speaks every second would drown everything else. -->
       <span class="sr" role="status">Message is about to be sent. Press Ctrl Z to undo.</span>
       <span class="what" aria-hidden="true">Sending “{w.subject || "No subject"}” in <b>{left(w)}</b> s</span>
       <button type="button" class="tb" title="Undo (Ctrl Z)" onclick={() => undo(w)}>Undo</button>
+      <i class="run" style:animation-duration="{Math.max(0, w.due - Date.now())}ms"></i>
     {:else}
       <span class="what" role="status">Sending “{w.subject || "No subject"}”…</span>
       <i style:transform="scaleX({parts[w.id] ?? 0})"></i>
@@ -35,5 +37,9 @@
   b { display: inline-block; min-width: 1.3em; text-align: right; font-variant-numeric: tabular-nums; }
   .tb { border-color: color-mix(in srgb, var(--popink) 40%, transparent); flex: none; --accent: var(--popink); --hover: color-mix(in srgb, var(--popink) 18%, transparent); }
   i { position: absolute; inset: auto 0 0; height: 3px; background: var(--popink); transform-origin: left; transition: transform 200ms linear; }
-  @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(calc(12px * var(--rise))); } }
+  .run { animation: run linear both; }
+  @keyframes run { to { transform: scaleX(0); } }
+  @media (prefers-reduced-motion: reduce) { .run { display: none; } }
+  :global([data-motion="off"]) .run { display: none; }
 </style>

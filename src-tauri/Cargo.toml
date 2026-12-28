@@ -35,8 +35,11 @@ cryptographic-message-syntax = { version = "0.28", default-features = false }
 rustls-webpki = { version = "0.103", default-features = false }
 base64 = "0.23"
 mime_guess = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.9"
 windows-native-keyring-store = "1"
 
 [dev-dependencies]

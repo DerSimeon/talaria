@@ -5,6 +5,7 @@
   import Editor from "./Editor.svelte";
   import { sameSignature, signed, size } from "./format";
   import Icon from "./Icon.svelte";
+  import { leave as away } from "./look.svelte";
 
   type Props = {
     start: Writing; note: string;
@@ -188,7 +189,7 @@
 
 <svelte:window onkeydown={(e) => { if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); send(); } }} />
 
-<section aria-label="Write a message">
+<section aria-label="Write a message" out:away|global={{ y: 16 }}>
   <form onsubmit={(e) => { e.preventDefault(); send(); }}>
     <header>
       <h2>{draft.subject || "New message"}</h2>
@@ -250,7 +251,7 @@
 
 <style>
   section { position: fixed; z-index: 20; inset: 5vh 0 auto; margin: auto; width: min(50rem, calc(100vw - 24px)); height: min(46rem, 90vh); background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 18px 60px #0005; animation: rise 200ms var(--ease); }
-  @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(calc(16px * var(--rise))); } }
   form { height: 100%; display: flex; flex-direction: column; }
   header { display: flex; align-items: center; gap: 1rem; padding: 0.6rem 0.6rem 0.6rem 1.2rem; }
   h2 { flex: 1; font-size: 1.1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

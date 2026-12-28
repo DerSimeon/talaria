@@ -53,6 +53,10 @@ pub enum Event {
         file: i64,
         part: f32,
     },
+    /// New unread mail in the inbox, oldest first.
+    Arrived {
+        ids: Vec<i64>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -133,8 +137,8 @@ fn forget_keys(secret: &str) -> Result<()> {
     Ok(creds::delete(secret)?)
 }
 
-/// Unique, not secret.
-fn random() -> String {
+/// Unique, and nobody outside this process can guess it. Not for keys.
+pub fn random() -> String {
     let part = || RandomState::new().build_hasher().finish();
     format!("{:016x}{:016x}", part(), part())
 }
@@ -498,6 +502,7 @@ impl Engine {
         let names = conn.names().await?;
         let sizes = conn.sizes().await?;
         let mut seen = store::pop_seen(&self.db(), account)?;
+        let before = (!seen.is_empty()).then(|| store::last_id(&self.db()));
         let mut uses: HashMap<&str, u32> = HashMap::new();
         for (_, name) in &names {
             *uses.entry(name).or_default() += 1;
@@ -523,6 +528,9 @@ impl Engine {
             }
         }
         self.changed(account);
+        if let Some(before) = before {
+            self.announce(account, before?)?;
+        }
         conn.quit().await
     }
 
@@ -534,11 +542,27 @@ impl Engine {
         f: &StoredFolder,
         quick: bool,
     ) -> Result<()> {
+        // The first download of an inbox is not news, nor is one the server numbered anew.
+        let known = store::mark(&self.db(), f.id)?.map(|(m, _)| m.validity);
+        let before = store::last_id(&self.db())?;
         let found = {
             let _quiet = live.ops.lock().await;
             self.compare(account, conn, f, quick).await?
         };
-        self.download(account, conn, f, found).await
+        let news = f.role == Some(Role::Inbox) && known == Some(found.0.validity);
+        self.download(account, conn, f, found).await?;
+        if news {
+            self.announce(account, before)?;
+        }
+        Ok(())
+    }
+
+    fn announce(&self, account: i64, before: i64) -> Result<()> {
+        let ids = store::arrived(&self.db(), account, before)?;
+        if !ids.is_empty() {
+            (self.emit)(Event::Arrived { ids });
+        }
+        Ok(())
     }
 
     /// Waits for the next full sync. Until then the server reports new mail in the inbox at once,

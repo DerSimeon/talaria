@@ -390,6 +390,24 @@ pub fn keep_popped(db: &mut Connection, account: i64, uidl: &str, mut m: Fetched
     Ok(tx.commit()?)
 }
 
+pub fn last_id(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Unread mail in the inbox that was stored after `before`, oldest first.
+pub fn arrived(db: &Connection, account: i64, before: i64) -> Result<Vec<i64>> {
+    let mut q = db.prepare_cached(
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE f.account_id = ?1 AND f.role = 'inbox' AND m.id > ?2 AND m.seen = 0 ORDER BY m.date",
+    )?;
+    let rows = q.query_map([account, before], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Puts a sent message into the local Sent folder and lets go of its draft.
 pub fn keep_sent(db: &mut Connection, account: i64, draft: i64, mut m: Fetched) -> Result<()> {
     let tx = db.transaction()?;
@@ -1145,6 +1163,14 @@ pub fn set_setting(db: &Connection, key: &str, value: &str) -> Result<()> {
     db.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
         params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn set_color(db: &Connection, account: i64, color: u8) -> Result<()> {
+    db.execute(
+        "UPDATE accounts SET color = ?2 WHERE id = ?1",
+        params![account, color],
     )?;
     Ok(())
 }

@@ -57,8 +57,15 @@ fn parse(raw: &[u8]) -> Option<Message<'_>> {
     guarded(|| MessageParser::default().parse(raw)).flatten()
 }
 
+/// Where the pages of the mail: scheme are, which differs per platform.
+pub const PAGES: &str = if cfg!(windows) {
+    "http://mail.localhost/"
+} else {
+    "mail://localhost/"
+};
+
 /// Removes characters that could reorder or hide text in a list row or file name.
-fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     let odd = |c: char| {
         c.is_control()
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{34f}' | '\u{ad}')
@@ -158,7 +165,7 @@ pub fn view(raw: &[u8]) -> Option<View> {
             date: m.date().map_or(0, |d| d.to_timestamp()),
             remote_images: html
                 .as_deref()
-                .is_some_and(|h| wants_remote(&sanitize(0, h))),
+                .is_some_and(|h| wants_remote(&sanitize(0, h, None))),
             text: html.is_none().then(|| text_of(&m)),
             files: m
                 .attachments()
@@ -237,10 +244,44 @@ pub fn decode(s: &str) -> Option<String> {
     String::from_utf8(bytes.collect::<Option<_>>()?).ok()
 }
 
+fn is_remote(address: &str) -> bool {
+    let a = address.trim_start().to_ascii_lowercase();
+    ["http:", "https:", "//"].iter().any(|s| a.starts_with(s))
+}
+
+fn through(prefix: &str, address: &str) -> String {
+    let a = address.trim();
+    let scheme = if a.starts_with("//") { "https:" } else { "" };
+    format!("{prefix}{}", encode(&format!("{scheme}{a}")))
+}
+
+/// Points the pictures in a style sheet at `prefix`. Whatever this does not recognize stays as it is,
+/// and the policy of the page blocks it.
+fn through_css(prefix: &str, css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(start) = lower[at..].find("url(").map(|i| at + i + 4) {
+        let Some(end) = lower[start..].find(')').map(|i| start + i) else {
+            break;
+        };
+        let address = css[start..end].trim().trim_matches(['"', '\'']);
+        out += &css[at..start];
+        if is_remote(address) {
+            out += &through(prefix, address);
+        } else {
+            out += &css[start..end];
+        }
+        at = end;
+    }
+    out + &css[at..]
+}
+
 /// First of two layers. The second is the frame: sandboxed, scripts off, and a policy that
-/// blocks every request, which is why `<style>` can stay.
-fn sanitize(id: i64, html: &str) -> String {
-    ammonia::Builder::default()
+/// blocks every request, which is why `<style>` can stay. With `remote`, pictures from the internet
+/// come through that address.
+fn sanitize(id: i64, html: &str, remote: Option<&str>) -> String {
+    let prefix = remote.map(str::to_owned);
+    let clean = ammonia::Builder::default()
         .add_tags(["style", "font", "center"])
         .rm_clean_content_tags(["style"])
         .add_generic_attributes([
@@ -266,19 +307,36 @@ fn sanitize(id: i64, html: &str) -> String {
             let scheme = value.trim_start().to_ascii_lowercase();
             if let Some(cid) = value.trim().strip_prefix("cid:") {
                 return (tag == "img" && attr == "src")
-                    .then(|| format!("/{id}/cid/{}", encode(cid)).into());
+                    .then(|| format!("{PAGES}{id}/cid/{}", encode(cid)).into());
             }
             if scheme.starts_with("data:") && !(tag == "img" && scheme.starts_with("data:image/")) {
                 return None;
             }
-            Some(value.into())
+            match (&prefix, attr) {
+                (Some(p), "src" | "background") if is_remote(value) => {
+                    Some(through(p, value).into())
+                }
+                (Some(p), "style") => Some(through_css(p, value).into()),
+                _ => Some(value.into()),
+            }
         })
         .clean(html)
-        .to_string()
+        .to_string();
+    let Some(prefix) = remote else {
+        return clean;
+    };
+    let mut parts = clean.split("<style");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (css, rest) = part.split_at(part.find("</style").unwrap_or(part.len()));
+        out += &format!("<style{}{rest}", through_css(prefix, css));
+    }
+    out
 }
 
 fn wants_remote(clean: &str) -> bool {
-    let html = clean.to_ascii_lowercase();
+    // Pictures inside the message are served by the app.
+    let html = clean.replace(PAGES, "").to_ascii_lowercase();
     let quotes = ["", "'", "\"", "&quot;", "&#39;", " "];
     ["http://", "https://", "//"].iter().any(|u| {
         html.contains(&format!("src=\"{u}"))
@@ -287,14 +345,23 @@ fn wants_remote(clean: &str) -> bool {
     })
 }
 
-/// The page shown in the reader's frame.
-pub fn html_page(id: i64, raw: &[u8]) -> Option<String> {
-    let clean = guarded(|| html_body(&parse(raw)?).map(|h| sanitize(id, &h))).flatten()?;
-    Some(format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light\"><style>\
-         body{{margin:0;padding:4px 0 24px;background:#fff;color:#1d1e20;font:15px/1.5 \"Segoe UI\",system-ui,sans-serif;overflow-wrap:anywhere}}\
-         img{{max-width:100%;height:auto}}a{{color:#2461c4}}</style></head><body>{clean}</body></html>"
-    ))
+/// A page for a frame inside the app. The app attaches its shortcuts to it, so the frame counts as
+/// part of the app; that is safe because nothing in it can run. The policy adds to the app's own.
+pub fn frame(style: &str, body: &str) -> String {
+    let own = PAGES.trim_end_matches('/');
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: {own}; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\
+         <meta name=\"referrer\" content=\"no-referrer\"><meta name=\"color-scheme\" content=\"light\"><style>\
+         body{{margin:0;background:#fff;color:#1d1e20;font:15px/1.5 \"Segoe UI\",system-ui,sans-serif;overflow-wrap:anywhere}}\
+         img{{max-width:100%;height:auto}}a{{color:#2461c4}}{style}</style></head><body>{body}</body></html>"
+    )
+}
+
+/// The page shown in the reader's frame. See `sanitize` for `remote`.
+pub fn html_page(id: i64, raw: &[u8], remote: Option<&str>) -> Option<String> {
+    let clean = guarded(|| html_body(&parse(raw)?).map(|h| sanitize(id, &h, remote))).flatten()?;
+    Some(frame("body{padding:4px 0 24px}", &clean))
 }
 
 /// What a reply or forward starts from.
@@ -433,7 +500,7 @@ mod tests {
     fn html(body: &str) -> String {
         let raw =
             format!("From: a@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{body}");
-        html_page(7, raw.as_bytes()).unwrap()
+        html_page(7, raw.as_bytes(), None).unwrap()
     }
 
     #[test]
@@ -479,11 +546,12 @@ mod tests {
             "<p style=\"background:url('https://e.test/a')\">x</p>",
             "<style>p{background:url(https://e.test/a)}</style>",
         ] {
-            assert!(wants_remote(&sanitize(7, remote)), "{remote}");
+            assert!(wants_remote(&sanitize(7, remote, None)), "{remote}");
         }
         let local = sanitize(
             7,
             "<img src=\"cid:logo@x\"><a href=\"https://e.test\">x</a>",
+            None,
         );
         assert!(!wants_remote(&local));
         assert!(local.contains("/7/cid/6c6f676f4078"), "{local}");
@@ -508,7 +576,34 @@ mod tests {
             let mut flipped = seed.to_vec();
             flipped[end] ^= 0x55;
             summarize(&flipped);
-            html_page(1, &flipped);
+            html_page(1, &flipped, Some("p/"));
         }
+    }
+
+    #[test]
+    fn allowed_pictures_come_through_the_app() {
+        let raw = b"Content-Type: text/html\r\n\r\n<style>p{background:URL( 'https://e.test/a' )}</style>\
+            <img src=\"https://e.test/b\"><td background=\"//e.test/c\"><p style=\"background:url(&quot;http://e.test/d&quot;)\">x url(https://e.test/said)</p>\
+            <a href=\"https://e.test/link\">y</a><i style=\"background:url(data:x)\">z</i>";
+        let page = html_page(1, raw, Some("P/")).unwrap();
+        for a in ["https://e.test/a", "https://e.test/b", "http://e.test/d"] {
+            assert!(!page.contains(a), "{page}");
+            assert!(page.contains(&format!("P/{}", encode(a))), "{a} in {page}");
+        }
+        for same in [
+            "https://e.test/link",
+            "url(https://e.test/said)",
+            "url(data:x)",
+        ] {
+            assert!(page.contains(same), "{same} in {page}");
+        }
+        assert!(
+            html_page(1, raw, None)
+                .unwrap()
+                .contains("https://e.test/b")
+        );
+        // Broken or odd addresses are left to the policy.
+        assert_eq!(through_css("P/", "a{b:url(https://x"), "a{b:url(https://x");
+        assert_eq!(through_css("P/", "url(\u{130})url()"), "url(\u{130})url()");
     }
 }
