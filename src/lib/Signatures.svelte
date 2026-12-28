@@ -12,6 +12,8 @@
   let deleting = $state(false);
   let error = $state("");
   let editor = $state<ReturnType<typeof Editor>>();
+  /** The signature as HTML code, while that is what the user edits. */
+  let code = $state<string | null>(null);
   const mine = $derived(all.filter((s) => s.account === whose));
   const oops = (e: unknown) => { error = reason(e); };
   const load = async () => (all = await api.signatures());
@@ -19,13 +21,24 @@
 
   const uses = (s: Signature) => (s.for_new && s.for_reply ? "New messages and replies" : s.for_new ? "New messages" : s.for_reply ? "Replies" : "When you pick it");
   function edit(s?: Signature) {
-    [error, deleting] = ["", false];
+    [error, deleting, code] = ["", false, null];
     editing = s ? { ...s } : { id: 0, account: whose, name: mine.length ? "" : "Standard", html: "<div><br></div>", for_new: !mine.length, for_reply: !mine.length };
+  }
+  async function swap() {
+    error = "";
+    if (code === null) return void (code = editor!.get());
+    try {
+      // The editor only ever gets HTML that has been made safe.
+      editing!.html = await api.cleanHtml(code);
+      code = null;
+    } catch (e) {
+      oops(e);
+    }
   }
   async function save(e: SubmitEvent) {
     e.preventDefault();
     try {
-      await api.saveSignature({ ...$state.snapshot(editing!), html: editor!.get() });
+      await api.saveSignature({ ...$state.snapshot(editing!), html: code ?? editor!.get() });
       await load();
       editing = null;
     } catch (e) {
@@ -68,7 +81,14 @@
   <form onsubmit={save}>
     <h2>{editing.id ? "Edit signature" : "New signature"}</h2>
     <label class="field"><span>Name</span><input bind:value={editing.name} required maxlength="60" autocomplete="off" /><small>Only you see this.</small></label>
-    <div class="box"><Editor bind:this={editor} html={editing.html} label="Signature" changed={() => {}} {choose} pasted={pictures} failed={oops} /></div>
+    <div class="box">
+      {#if code === null}<Editor bind:this={editor} html={editing.html} label="Signature" changed={() => {}} {choose} pasted={pictures} failed={oops} />
+      {:else}<textarea bind:value={code} aria-label="Signature as HTML" spellcheck="false"></textarea>{/if}
+    </div>
+    <div class="code">
+      <button type="button" class="tb" onclick={swap}>{code === null ? "Edit HTML" : "Show result"}</button>
+      {#if code !== null}<small>Use inline styles. Scripts, style blocks and classes are removed.</small>{/if}
+    </div>
     <label class="tick"><input type="checkbox" bind:checked={editing.for_new} /><span>Use for new messages</span></label>
     <label class="tick"><input type="checkbox" bind:checked={editing.for_reply} /><span>Use for replies and forwards</span></label>
     {#if error}<p class="bad" role="alert">{error}</p>{/if}
@@ -101,6 +121,9 @@
 <style>
   h2 { font-size: 1.15rem; margin-bottom: 0.8rem; }
   .box { display: flex; height: 17rem; margin: 1rem 0; border: 1px solid light-dark(#85888f, #7b7f88); border-radius: var(--r); overflow: hidden; }
+  textarea { flex: 1; min-width: 0; padding: 0.8rem 1rem; border: 0; resize: none; background: var(--bg); color: var(--ink); font: 0.93rem/1.5 Consolas, monospace; outline-offset: -2px; }
+  .code { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.8rem; margin-bottom: 1rem; }
+  .code small { color: var(--dim); }
   .tick { margin-top: 0.5rem; }
   .bad { margin-top: 0.7rem; }
   ul { margin-top: 0.5rem; }
