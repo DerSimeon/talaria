@@ -11,10 +11,15 @@
   import Setup from "./lib/Setup.svelte";
 
   let accounts = $state<Account[] | null>(null);
+  /** 0 stands for all accounts together. */
   let account = $state(0);
+  let unread = $state.raw(new Map<number, number>());
+  /** What the search box says, and what the list shows results for. */
+  let q = $state("");
+  let term = $state("");
   let boxes = $state.raw<Box[]>([]);
   let key = $state("inbox");
-  let list = $state.raw<List>({ ids: [], dates: [] });
+  let list = $state.raw<List>({ ids: [], dates: [], threads: [] });
   let loaded = $state(false);
   const lines = new SvelteMap<number, Line>();
   const picked = new SvelteSet<number>();
@@ -22,6 +27,12 @@
   const leaving = new Set<number>();
   let current = $state<number | null>(null);
   let open = $state(false);
+  /** The unfolded message of the open conversation. */
+  let reading = $state(0);
+  let version = $state(0);
+  let adding = $state(false);
+  /** The account a dialog is about. */
+  let about = $state(0);
   let waiting = $state.raw<Waiting[]>([]);
   let writing = $state<{ draft: Draft; note: string } | null>(null);
   let toast = $state("");
@@ -35,8 +46,21 @@
   let messages = $state<ReturnType<typeof MessageList>>();
   let composer = $state<ReturnType<typeof Composer>>();
   let modal = $state<HTMLDialogElement>();
+  let box = $state<HTMLInputElement>();
 
-  const me = $derived(accounts?.find((a) => a.id === account));
+  const find = (id: number | undefined) => accounts?.find((a) => a.id === id);
+  const me = $derived(find(account));
+  const several = $derived((accounts?.length ?? 0) > 1);
+  const scope = $derived(me ? [me] : (accounts ?? []));
+  const syncing = $derived(scope.some((a) => a.status.syncing));
+  const offline = $derived(scope.filter((a) => a.status.fail?.kind === "offline"));
+  const broken = $derived(scope.filter((a) => a.status.fail && a.status.fail.kind !== "offline"));
+  /** Search lists single messages; everywhere else a line is a conversation. */
+  const searching = $derived(term !== "");
+  const thread = $derived(current === null ? 0 : (list.threads[list.ids.indexOf(current)] ?? 0));
+  const who = $derived(find(about));
+  // On the root element, so that the composer and dialogs follow too.
+  $effect(() => { document.documentElement.className = me ? `c${me.color}` : ""; });
   const main = $derived(boxes.filter((b) => b.key === "starred" || (b.role && b.role !== "junk")));
   const more = $derived(boxes.filter((b) => !main.includes(b)));
   const moreOpen = $derived(more.find((b) => b.key === key));
@@ -52,34 +76,40 @@
   const visible = (l: List): List => {
     if (!leaving.size) return l;
     const keep = l.ids.map((id) => !leaving.has(id));
-    return { ids: l.ids.filter((_, i) => keep[i]), dates: l.dates.filter((_, i) => keep[i]) };
+    return { ids: l.ids.filter((_, i) => keep[i]), dates: l.dates.filter((_, i) => keep[i]), threads: l.threads.filter((_, i) => keep[i]) };
   };
   async function loadAccounts() {
     accounts = await api.accounts();
-    if (!accounts.some((a) => a.id === account)) account = accounts[0]?.id ?? 0;
+    if (!me || !several) account = several ? 0 : (accounts[0]?.id ?? 0);
   }
+  const loadUnread = async () => (unread = new Map(await api.unread()));
   let turn = 0;
   async function load(fresh: boolean) {
-    if (!account) return;
+    if (!accounts?.length) return;
     const mine = ++turn;
     if (fresh) loaded = false;
-    const [b, l] = await Promise.all([api.boxes(account), api.list(account, key)]);
+    const [b, l] = await Promise.all([api.boxes(account), term ? api.search(account, key, term) : api.list(account, key)]);
     if (mine !== turn) return;
     const old = list;
     boxes = b;
     list = visible(l);
+    const now = new Set(list.ids);
+    // Before anything is awaited, or the open conversation would seem to be gone for a moment.
+    // A new reply takes the place of its conversation in the list; whatever pointed there follows.
+    const follow = (id: number) => (searching ? -1 : list.threads.indexOf(old.threads[old.ids.indexOf(id)] ?? -1));
+    for (const id of picked) if (!now.has(id)) { picked.delete(id); const at = follow(id); if (at >= 0) picked.add(list.ids[at]!); }
+    if (current !== null && !now.has(current)) { const at = follow(current); if (at >= 0) current = list.ids[at]!; }
+    if (current === null || !now.has(current)) step(old);
     if (!fresh && lines.size) {
       const known = [...lines.keys()].slice(-300);
-      const got = await api.rows(known);
+      const got = await api.rows(known, !searching);
       if (mine !== turn) return;
       const there = new Set(got.map((m) => m.id));
       for (const id of lines.keys()) if (!there.has(id)) lines.delete(id);
       for (const m of got) lines.set(m.id, m);
     }
     loaded = true;
-    const now = new Set(list.ids);
-    for (const id of picked) if (!now.has(id)) picked.delete(id);
-    if (current === null || !now.has(current)) step(old);
+    version++;
   }
   /** Picks the message that took the place of the current one. */
   function step(old: List) {
@@ -92,8 +122,10 @@
     const missing = ids.filter((id) => !lines.has(id) && !asked.has(id));
     if (!missing.length) return;
     missing.forEach((id) => asked.add(id));
+    const whole = !searching;
     try {
-      for (const m of await api.rows(missing)) lines.set(m.id, m);
+      const got = await api.rows(missing, whole);
+      if (whole === !searching) for (const m of got) lines.set(m.id, m);
     } finally {
       missing.forEach((id) => asked.delete(id));
     }
@@ -101,37 +133,56 @@
   /** Sync reports every batch; redrawing a few times a second is enough. */
   let soon = 0;
   const changed = () => {
-    soon ||= window.setTimeout(() => { soon = 0; load(false).catch((e) => say(reason(e))); }, 120);
+    soon ||= window.setTimeout(() => { soon = 0; Promise.all([load(false), loadUnread()]).catch((e) => say(reason(e))); }, 120);
   };
+  let typing = 0;
+  function seek(wait = 100) {
+    clearTimeout(typing);
+    typing = window.setTimeout(() => {
+      if (term === q.trim()) return;
+      if (!term !== !q.trim()) { lines.clear(); picked.clear(); list = { ids: [], dates: [], threads: [] }; }
+      [term, current, open] = [q.trim(), null, false];
+      load(false).catch((e) => say(reason(e)));
+    }, wait);
+  }
+  function clearSearch() {
+    q = "";
+    seek(0);
+  }
   const loadOutbox = async () => (waiting = await api.outbox());
 
   onMount(() => {
     const off = [
       listen<CoreEvent>("core", ({ payload: e }) => {
         if (e.type === "outbox") loadOutbox();
-        else if (e.type === "changed") { if (e.account === account) changed(); }
-        else { const a = accounts?.find((a) => a.id === e.account); if (a) a.status = e.status; }
+        else if (e.type === "changed") { if (!account || e.account === account) changed(); else loadUnread(); }
+        else { const a = find(e.account); if (a) a.status = e.status; }
       }),
-      listen<string>("mailto", ({ payload }) => write(fromMailto(payload, account))),
+      listen<string>("mailto", ({ payload }) => write(fromMailto(payload, writer()))),
     ];
     (async () => {
       await Promise.all(off);
       await loadAccounts();
-      await Promise.all([load(true), loadOutbox()]);
+      await Promise.all([load(true), loadUnread(), loadOutbox()]);
       const kept = localStorage.getItem("draft");
-      if (kept && account) writing = { draft: JSON.parse(kept), note: "Restored from before Talaria closed." };
+      if (kept && accounts?.length) {
+        const draft: Draft = JSON.parse(kept);
+        if (!find(draft.account)) draft.account = writer();
+        writing = { draft, note: "Restored from before Talaria closed." };
+      }
     })().catch((e) => (failed = reason(e)));
     return () => off.forEach((o) => o.then((f) => f()));
   });
 
   // ---- moving around
-  function show(k: string) {
-    key = k;
+  function show(k: string, a = account) {
+    [key, account, q, term] = [k, a, "", ""];
+    clearTimeout(typing);
     current = null;
     open = false;
     picked.clear();
     lines.clear();
-    list = { ids: [], dates: [] };
+    list = { ids: [], dates: [], threads: [] };
     load(true).catch((e) => say(reason(e)));
   }
   function openMessage(id: number) {
@@ -148,11 +199,17 @@
   }
 
   // ---- acting on messages
+  /** "message", "3 messages", "conversation" or "3 conversations". */
+  function noun(ids: number[], whole = !searching) {
+    const word = whole && ids.some((id) => (lines.get(id)?.count ?? 1) > 1) ? "conversation" : "message";
+    return ids.length > 1 ? `${ids.length} ${word}s` : word;
+  }
   const targets = () => (picked.size ? [...picked] : current === null ? [] : [current]);
-  async function act(ids: number[], action: Action) {
+  async function act(ids: number[], action: Action, whole = !searching) {
     if (!ids.length) return;
     const moves = ["archive", "trash", "inbox", "erase"].includes(action);
-    if (moves && action === key) return;
+    if (moves && !searching && action === key) return;
+    const what = noun(ids, whole);
     if (moves) {
       const old = list;
       ids.forEach((id) => leaving.add(id));
@@ -164,8 +221,8 @@
       for (const id of ids) { const m = lines.get(id); if (m) lines.set(id, { ...m, ...patch }); }
     }
     try {
-      await api.act(ids, action);
-      if (moves) say(`${ids.length > 1 ? `${ids.length} messages` : "Message"} ${{ archive: "archived", trash: "moved to Trash", inbox: "moved to Inbox", erase: "deleted" }[action as "erase"]}.`);
+      await api.act(ids, action, whole);
+      if (moves) say(`${what.charAt(0).toUpperCase()}${what.slice(1)} ${{ archive: "archived", trash: "moved to Trash", inbox: "moved to Inbox", erase: "deleted" }[action as "erase"]}.`);
     } catch (e) {
       say(reason(e));
     } finally {
@@ -187,13 +244,17 @@
     if (writing) return say("Finish or close the message you are writing first.");
     writing = { draft, note };
   }
-  const compose = () => write({ account, to: "", cc: "", bcc: "", subject: "", body: "", reply_to: null });
+  /** The account to write from. */
+  const writer = () => account || (accounts?.[0]?.id ?? 0);
+  const compose = () => write({ account: writer(), to: "", cc: "", bcc: "", subject: "", body: "", reply_to: null });
   async function reply(mode: ReplyMode) {
-    if (current === null || !me) return;
-    const id = current;
+    if (current === null) return;
+    const id = open && reading ? reading : current;
+    const from = find(lines.get(current)?.account) ?? find(writer());
+    if (!from) return;
     try {
       const o = await api.origin(id);
-      write(answer(mode, o, id, me), mode === "forward" && o.files ? "The attachments are not included. Talaria cannot forward them yet." : "");
+      write(answer(mode, o, id, from), mode === "forward" && o.files ? "The attachments are not included. Talaria cannot forward them yet." : "");
     } catch (e) {
       say(reason(e));
     }
@@ -213,8 +274,8 @@
   }
 
   // ---- account
-  async function ask(which: typeof dialog) {
-    [dialog, password, refused] = [which, "", ""];
+  async function ask(which: typeof dialog, id = account) {
+    [dialog, about, password, refused] = [which, id, "", ""];
     await tick();
     modal?.showModal();
   }
@@ -222,9 +283,8 @@
     e.preventDefault();
     [busy, refused] = [true, ""];
     try {
-      await api.changePassword(account, password);
+      await api.changePassword(about, password);
       modal?.close();
-      api.refresh(account);
     } catch (e) {
       const r = e as Refused;
       refused = (r.incoming ?? r.outgoing)?.message ?? reason(e);
@@ -235,13 +295,13 @@
   async function removeAccount() {
     busy = true;
     try {
-      await api.removeAccount(account);
+      await api.removeAccount(about);
       modal?.close();
-      localStorage.removeItem("draft");
+      if (JSON.parse(localStorage.getItem("draft") ?? "{}").account === about) localStorage.removeItem("draft");
       lines.clear();
-      [current, open, key, list, boxes] = [null, false, "inbox", { ids: [], dates: [] }, []];
       await loadAccounts();
-      await loadOutbox();
+      show("inbox");
+      await Promise.all([loadUnread(), loadOutbox()]);
     } catch (e) {
       refused = reason(e);
     } finally {
@@ -249,29 +309,46 @@
     }
   }
   async function added(id: number) {
+    adding = false;
     await loadAccounts();
-    account = id;
-    api.refresh(id);
-    await load(true);
+    show("inbox", id);
+  }
+  function add() {
+    if (writing) return say("Finish or close the message you are writing first.");
+    modal?.close();
+    adding = true;
+  }
+  const refresh = () => scope.forEach((a) => api.refresh(a.id));
+  async function setInterval(secs: number) {
+    if (!who) return;
+    who.refresh_secs = secs;
+    await api.setInterval(who.id, secs).catch((e) => (refused = reason(e)));
   }
 
   // ---- keyboard
   const KEYS = [
     ["J", "Next message"], ["K", "Previous message"], ["Enter", "Open message"], ["Esc", "Back, or close"], ["C", "Write a message"],
     ["R", "Reply"], ["A", "Reply all"], ["F", "Forward"], ["E", "Archive"], ["#", "Delete"], ["U", "Mark as read or unread"],
-    ["S", "Star"], ["X", "Select"], ["F5", "Check for mail"], ["Ctrl Enter", "Send"], ["?", "Show this list"],
+    ["S", "Star"], ["X", "Select"], ["/", "Search"], ["Ctrl 1–9", "Switch account"], ["F5", "Check for mail"], ["Ctrl Enter", "Send"], ["?", "Show this list"],
   ];
   function keydown(e: KeyboardEvent) {
     if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) {
       e.preventDefault(); // the webview would reload the whole app
-      if (account) api.refresh(account);
+      refresh();
       return;
     }
-    if (dialog || !me) return;
+    if (dialog || adding || !accounts?.length) return;
+    if (e.ctrlKey && !e.altKey && e.key >= "1" && e.key <= "9") {
+      const to = [...(several ? [0] : []), ...accounts.map((a) => a.id)][+e.key - 1];
+      if (to !== undefined) { e.preventDefault(); show("inbox", to); }
+      return;
+    }
     if (e.key === "Escape") {
       if (writing) composer?.leave();
       else if (picked.size) picked.clear();
+      else if (e.target === box) { if (q) clearSearch(); box?.blur(); }
       else if (innerWidth <= 1000 && open) { open = false; if (current !== null) messages?.reveal(current, true); }
+      else if (searching) clearSearch();
       return;
     }
     if (writing || e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement).matches("input,textarea,select")) return;
@@ -280,29 +357,31 @@
       r: () => reply("reply"), a: () => reply("all"), f: () => reply("forward"),
       e: () => act(targets(), "archive"), "#": () => trash(targets()), Delete: () => trash(targets()),
       u: () => toggleRead(targets()), s: () => toggleStar(targets()),
-      x: () => { if (current !== null) picked.has(current) ? picked.delete(current) : picked.add(current); }, "?": () => ask("keys"),
+      x: () => { if (current !== null) picked.has(current) ? picked.delete(current) : picked.add(current); }, "?": () => ask("keys"), "/": () => box?.select(),
     };
     const f = run[e.key.length === 1 ? e.key.toLowerCase() : e.key];
     if (f) { e.preventDefault(); f(); }
   }
 </script>
 
-<svelte:window onkeydown={keydown} />
+<svelte:window onkeydown={keydown} ononline={() => api.reconnect()} />
 
 {#if failed}
   <div class="empty" role="alert"><h2>Talaria could not start</h2><p>{failed}</p></div>
 {:else if accounts && !accounts.length}
   <Setup {added} />
-{:else if me}
+{:else if adding}
+  <Setup {added} cancel={() => (adding = false)} />
+{:else if accounts}
   <div class={["app", open && "open"]}>
     <div class="bar">
-      <h1>{me.name}</h1>
+      <h1>{me?.name ?? "All inboxes"}</h1>
       <nav class="tabs" aria-label="Folders">
         {#each main as b (b.key)}
-          <button type="button" aria-current={b.key === key} onclick={() => show(b.key)}>{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
+          <button type="button" aria-current={b.key === key && !searching} onclick={() => show(b.key)}>{b.name}{#if b.count}<span class="n">{b.count}</span>{/if}</button>
         {/each}
       </nav>
-      <button type="button" class={["more", moreOpen && "on"]} popovertarget="folders">{moreOpen?.name ?? "More"}<Icon name="down" /></button>
+      {#if more.length}<button type="button" class={["more", moreOpen && "on"]} popovertarget="folders">{moreOpen?.name ?? "More"}<Icon name="down" /></button>{/if}
       <div id="folders" popover>
         {#each more as b (b.key)}
           <button type="button" aria-current={b.key === key} popovertarget="folders" popovertargetaction="hide" onclick={() => show(b.key)}>
@@ -310,21 +389,32 @@
         {/each}
       </div>
       <span class="gap"></span>
-      <span class="hint" role="status">{me.status.syncing ? "Checking for mail…" : ""}</span>
-      <button type="button" class="ib" title="Check for mail (F5)" aria-label="Check for mail" disabled={me.status.syncing} onclick={() => api.refresh(account)}><Icon name="refresh" /></button>
+      <label class="find"><Icon name="search" /><input bind:this={box} bind:value={q} oninput={() => seek()} onkeydown={(e) => { if (["Enter", "ArrowDown"].includes(e.key) && list.ids[0]) { e.preventDefault(); e.stopPropagation(); current ??= list.ids[0]; messages?.reveal(current, true); if (e.key === "Enter") open = true; } }}
+        type="search" placeholder={me && several ? `Search ${me.name}` : "Search mail"} aria-label="Search mail" title="Search (/)" autocomplete="off" spellcheck="false" /></label>
+      <span class="sr" role="status">{syncing ? "Checking for mail" : ""}</span>
+      <button type="button" class={["ib", syncing && "spin"]} title={syncing ? "Checking for mail…" : "Check for mail (F5)"} aria-label="Check for mail" onclick={refresh}><Icon name="refresh" /></button>
       <button type="button" class="ib" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onclick={() => ask("keys")}><Icon name="keys" /></button>
       <button type="button" class="ib" title="Account" aria-label="Account" onclick={() => ask("account")}><Icon name="user" /></button>
       <button type="button" class="tb main" title="Write a message (C)" onclick={compose}><Icon name="pen" />Write</button>
     </div>
     <nav class="rail" aria-label="Accounts">
-      {#each accounts ?? [] as a (a.id)}
-        {const unread = $derived(a.id === account ? (boxes.find((b) => b.key === "inbox")?.count ?? 0) : 0)}
-        <button type="button" title={a.email} aria-current={a.id === account} onclick={() => { account = a.id; show("inbox"); }}>
+      {#if several}
+        {const n = $derived([...unread.values()].reduce((a, b) => a + b, 0))}
+        <button type="button" class="every" title="All accounts (Ctrl 1)" aria-current={!account} onclick={() => show("inbox", 0)}>
+          <span class="badge"><Icon name="inbox" /></span>
+          {#if n}<sup>{n > 99 ? "99+" : n}</sup>{/if}
+          <span class="name">All</span>
+        </button>
+      {/if}
+      {#each accounts as a, i (a.id)}
+        {const n = $derived(unread.get(a.id) ?? 0)}
+        <button type="button" class="c{a.color}" title="{a.email} (Ctrl {i + (several ? 2 : 1)})" aria-current={a.id === account} onclick={() => show("inbox", a.id)}>
           <span class="badge">{initials(a.name)[0]}</span>
-          {#if a.status.fail?.kind === "auth"}<sup title="Sign in again">!</sup>{:else if unread}<sup>{unread > 99 ? "99+" : unread}</sup>{/if}
+          {#if a.status.fail?.kind === "auth"}<sup title="Sign in again">!</sup>{:else if n}<sup>{n > 99 ? "99+" : n}</sup>{/if}
           <span class="name">{a.name}</span>
         </button>
       {/each}
+      <button type="button" class="ib" title="Add account" aria-label="Add account" onclick={add}><Icon name="plus" /></button>
     </nav>
     <div class="banners" role="status">
       {#each waiting as w (w.id)}
@@ -336,22 +426,32 @@
           <button type="button" class="tb" onclick={() => settle(w, "drop")}>{w.state === "uncertain" ? "It arrived" : "Discard"}</button>
         </div>
       {/each}
-      {#if me.status.fail}
+      {#each broken as a (a.id)}
         <div class="banner">
-          <span>{me.status.fail.message}{me.status.fail.kind === "offline" ? " Saved mail is still here." : ""}</span>
-          {#if me.status.fail.kind === "auth"}<button type="button" class="tb" onclick={() => ask("password")}>Enter password</button>{/if}
-          <button type="button" class="tb" onclick={() => api.refresh(account)}>Try again</button>
+          <span>{#if several}<b>{a.name}:</b> {/if}{a.status.fail?.message}</span>
+          {#if a.status.fail?.kind === "auth"}<button type="button" class="tb" onclick={() => ask("password", a.id)}>Enter password</button>{/if}
+          <button type="button" class="tb" onclick={() => api.refresh(a.id)}>Try again</button>
+        </div>
+      {/each}
+      {#if offline.length}
+        <div class="banner">
+          <span>{#if several}<b>{offline.map((a) => a.name).join(", ")}:</b> {/if}{offline.length > 1 ? "No connection. Check the internet connection." : offline[0]?.status.fail?.message} Saved mail is still here, and Talaria keeps trying.</span>
+          <button type="button" class="tb" onclick={() => offline.forEach((a) => api.refresh(a.id))}>Try again</button>
         </div>
       {/if}
     </div>
     <main>
       <section class="panel mid" aria-label="Messages">
         {#if list.ids.length}
-          <MessageList bind:this={messages} {list} {lines} {picked} {current} outgoing={key === "sent" || key === "drafts"} {need} open={openMessage} {act} {trash} />
-        {:else if !loaded || me.status.syncing}
+          <MessageList bind:this={messages} {list} {lines} {picked} {current} outgoing={!searching && (key === "sent" || key === "drafts")} owner={(m) => (account ? undefined : find(m.account))} {need} open={openMessage} {act} {trash} />
+        {:else if !loaded || (!searching && scope.some((a) => a.status.syncing && !a.status.synced))}
           <div class="skel" role="status" aria-label="Loading mail">{#each { length: 7 } as _}<i></i>{/each}</div>
+        {:else if searching}
+          <div class="empty"><h2>No mail matches your search</h2><p>Try fewer words{account && several ? ", or search all accounts" : ""}.{key === "trash" || key === "junk" ? "" : " Trash and Junk are searched when you open them first."}</p>
+            <div class="pair">{#if account && several}<button type="button" class="tb main" onclick={() => { account = 0; load(false).catch((e) => say(reason(e))); }}>Search all accounts</button>{/if}
+              <button type="button" class="tb" onclick={clearSearch}>Clear search</button></div></div>
         {:else}
-          <div class="empty"><h2>{key === "inbox" ? "Inbox is empty" : "Nothing here yet"}</h2><p>{key === "inbox" ? "Press F5 to check for new mail." : "Messages you move here will show up in this folder."}</p></div>
+          <div class="empty"><h2>{key === "inbox" ? "Inbox is empty" : "Nothing here yet"}</h2><p>{key === "inbox" ? "New mail appears here as soon as it arrives." : "Messages you move here will show up in this folder."}</p></div>
         {/if}
         {#if picked.size}
           <div class="bulk" role="toolbar" aria-label="Selected messages">
@@ -366,7 +466,7 @@
       </section>
       <section class="panel read" aria-label="Open message">
         {#if open && current !== null}
-          <Reader id={current} line={lines.get(current)} {reply} {act} {trash} {say} back={() => { open = false; if (current !== null) messages?.reveal(current, true); }} />
+          <Reader id={current} talk={searching ? `m${current}` : `t${thread}`} {version} line={lines.get(current)} owner={several ? find(lines.get(current)?.account) : undefined} bind:shown={reading} {reply} {act} {trash} {say} back={() => { open = false; if (current !== null) messages?.reveal(current, true); }} />
         {:else}
           <div class="empty"><h2>No message open</h2><p>Pick one from the list, or press J and K to move through it.</p></div>
         {/if}
@@ -374,7 +474,7 @@
     </main>
   </div>
   {#if writing}
-    <Composer bind:this={composer} start={writing.draft} note={writing.note} accounts={accounts ?? []} close={() => (writing = null)} sent={say} />
+    <Composer bind:this={composer} start={writing.draft} note={writing.note} {accounts} close={() => (writing = null)} sent={say} />
   {/if}
 {/if}
 
@@ -385,28 +485,45 @@
       <ul class="keys">{#each KEYS as [k, what]}<li>{what}<kbd>{k}</kbd></li>{/each}</ul>
       <div class="actions"><button type="button" class="tb" onclick={() => modal?.close()}>Close</button></div>
     {:else if dialog === "erase"}
-      <h2>Delete {erasing.length > 1 ? `${erasing.length} messages` : "this message"} forever?</h2>
+      <h2>Delete {erasing.length > 1 ? "" : "this "}{noun(erasing)} forever?</h2>
       <p>This cannot be undone.</p>
       <div class="actions">
         <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
         <button type="button" class="tb danger" onclick={() => { modal?.close(); act(erasing, "erase"); }}>Delete forever</button>
       </div>
-    {:else if dialog === "account" && me}
-      <h2>{me.name}</h2>
-      <p>{me.email}</p>
-      <p class="hint">Incoming: {me.incoming.host}:{me.incoming.port}<br />Outgoing: {me.outgoing.host}:{me.outgoing.port}</p>
+    {:else if dialog === "account" && !who}
+      <h2>Accounts</h2>
+      <ul class="people">
+        {#each accounts ?? [] as a (a.id)}
+          <li><button type="button" onclick={() => (about = a.id)}><i class="dot c{a.color}"></i><b>{a.name}</b><span>{a.email}</span></button></li>
+        {/each}
+      </ul>
+      <div class="actions">
+        <button type="button" class="tb" onclick={add}><Icon name="plus" />Add account</button>
+        <span class="gap"></span>
+        <button type="button" class="tb" onclick={() => modal?.close()}>Close</button>
+      </div>
+    {:else if dialog === "account" && who}
+      <h2>{who.name}</h2>
+      <p>{who.email}</p>
+      <p class="hint">Incoming: {who.incoming.host}:{who.incoming.port}<br />Outgoing: {who.outgoing.host}:{who.outgoing.port}</p>
+      <label class="field every-field"><span>Check all folders every</span>
+        <select value={who.refresh_secs} onchange={(e) => setInterval(+e.currentTarget.value)}>
+          {#each [1, 5, 15, 30, 60] as min}<option value={min * 60}>{min === 1 ? "minute" : min === 60 ? "hour" : `${min} minutes`}</option>{/each}
+        </select>
+        <small>New mail in the inbox arrives at once if the server supports it.</small></label>
       <p class="hint">Removing the account deletes its mail and password from this PC. Mail on the server stays.</p>
       {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
       <div class="actions">
         <button type="button" class="tb danger" disabled={busy} onclick={removeAccount}>Remove account</button>
         <span class="gap"></span>
-        <button type="button" class="tb" onclick={() => ask("password")}>Change password</button>
+        <button type="button" class="tb" onclick={() => ask("password", about)}>Change password</button>
         <button type="button" class="tb" onclick={() => modal?.close()}>Close</button>
       </div>
-    {:else if dialog === "password" && me}
+    {:else if dialog === "password" && who}
       <form onsubmit={changePassword}>
         <h2>Enter password</h2>
-        <label class="field"><span>Password for {me.email}</span><input type="password" bind:value={password} required autocomplete="off" /></label>
+        <label class="field"><span>Password for {who.email}</span><input type="password" bind:value={password} required autocomplete="off" /></label>
         {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
         <div class="actions">
           <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
@@ -434,10 +551,22 @@
   #folders button:hover { background: var(--hover); }
   #folders button[aria-current="true"] { background: var(--pick); font-weight: 650; }
   #folders .n { margin-left: auto; }
-  .bar .hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .find { display: flex; align-items: center; gap: 0.5rem; flex: 0 1 16rem; min-width: 9rem; padding: 0 0.7rem; border-radius: var(--r); background: var(--bg); color: var(--dim); }
+  .find:focus-within { outline: 2px solid var(--accent); }
+  .find input { flex: 1; height: 2.4rem; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); }
+  .find input::placeholder { color: var(--dim); opacity: 1; }
+  .spin :global(.i) { animation: turn 1s linear infinite; }
+  @keyframes turn { to { transform: rotate(1turn); } }
+  .pair { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
+  .people button { display: flex; align-items: center; gap: 0.7rem; width: 100%; padding: 0.6rem 0.5rem; border: 0; border-radius: var(--r); background: none; text-align: left; }
+  .people button:hover { background: var(--hover); }
+  .people span { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+  .every-field { margin: 1rem 0; }
   .bar .tb { margin-left: 0.4rem; flex: none; }
   .rail { grid-area: rail; display: flex; flex-direction: column; align-items: center; gap: 0.4rem; width: 4.7rem; margin-right: 0.5rem; padding: 4px; overflow-y: auto; scrollbar-width: none; }
-  .rail button { position: relative; display: grid; justify-items: center; gap: 0.2rem; width: 100%; padding: 0.35rem 0; border: 0; border-radius: var(--r); background: none; color: var(--dim); font-size: 0.87rem; flex: none; }
+  .rail > .ib { width: 2.7rem; height: 2.7rem; justify-items: center; padding: 0; color: var(--dim); }
+  .rail button:not(.ib) { position: relative; display: grid; justify-items: center; gap: 0.2rem; width: 100%; padding: 0.35rem 0; border: 0; border-radius: var(--r); background: none; color: var(--dim); font-size: 0.87rem; flex: none; }
+  .every { --me: light-dark(#43474f, #d3d6dd); }
   .badge { display: grid; place-items: center; width: 2.7rem; height: 2.7rem; margin: 4px; border-radius: 14px; font-weight: 650; font-size: 1.1rem; background: var(--me); color: light-dark(#fff, #15161a); }
   .name { max-width: 100%; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
   .rail button[aria-current="true"] { color: var(--ink); font-weight: 650; }
@@ -467,10 +596,9 @@
     .read { visibility: hidden; }
     .open .read { visibility: visible; }
     .open .mid { visibility: hidden; }
-    .bar .hint { display: none; }
-  }
-  @media (max-width: 760px) {
     .bar { flex-wrap: wrap; }
+    .find { flex: 1 1 9rem; }
+    .bar > .gap { display: none; }
     .tabs { order: 1; flex: 1 1 calc(100% - 8rem); }
     .more { order: 1; }
   }

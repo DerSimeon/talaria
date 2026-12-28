@@ -1,10 +1,10 @@
 /* The Mix design, see DESIGN.md. Every colour is a variable set here. */
 :root {
   color-scheme: light dark;
-  /* The colour of the open account. Phase 3 sets it per account. */
-  --me: light-dark(#2461c4, #8db8ff);
+  /* The colour of the open account, set by one of the classes below. Graphite stands for all. */
+  --me: light-dark(#43474f, #d3d6dd);
   --accent: var(--me);
-  --on: light-dark(#fff, #0b1c38);
+  --on: light-dark(#fff, #15161a);
   --tone: light-dark(color-mix(in oklab, var(--accent) 6%, #efeff0), color-mix(in oklab, var(--accent) 5%, #0c0d0e));
   --bg: light-dark(#fff, #212225);
   --ink: light-dark(#1d1e20, #ebecee);
@@ -23,6 +23,14 @@
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   font-size: 15px;
 }
+.c0 { --me: light-dark(#2461c4, #8db8ff); }
+.c1 { --me: light-dark(#b24a0c, #ffb07a); }
+.c2 { --me: light-dark(#0b7265, #6fd6c5); }
+.c3 { --me: light-dark(#8a3a8f, #e5a6ea); }
+.c4 { --me: light-dark(#55701a, #b7d67a); }
+.c5 { --me: light-dark(#b3305a, #ff9fbb); }
+.dot { display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--me); flex: none; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 * { box-sizing: border-box; min-width: 0; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent; }
 [hidden] { display: none !important; }
 html, body, #app { height: 100%; }

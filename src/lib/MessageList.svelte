@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import type { Action, Line, List } from "./api";
+  import type { Account, Action, Line, List } from "./api";
   import { group, initials, label, tone, when } from "./format";
   import Icon from "./Icon.svelte";
 
@@ -11,12 +11,14 @@
     current: number | null;
     /** Sent and Drafts show who a message goes to. */
     outgoing: boolean;
+    /** The account to mark a message with, when several are listed together. */
+    owner: (m: Line) => Account | undefined;
     need: (ids: number[]) => void;
     open: (id: number) => void;
     act: (ids: number[], action: Action) => void;
     trash: (ids: number[]) => void;
   };
-  let { list, lines, picked, current, outgoing, need, open, act, trash }: Props = $props();
+  let { list, lines, picked, current, outgoing, owner, need, open, act, trash }: Props = $props();
 
   const ROW = 58;
   const HEAD = 38;
@@ -84,13 +86,14 @@
       <div class={["row", { unread: m && !m.seen, cur: id === current, sel: picked.has(id) }]} data-id={id} style:transform="translateY({y}px)">
         {#if m}
           {const who = $derived(outgoing ? m.to || "No recipient" : label(m.from))}
+          {const from = $derived(owner(m))}
           <button
             type="button" class="hit" tabindex={id === current ? 0 : -1} aria-current={id === current}
-            aria-label="{m.seen ? '' : 'Unread. '}{outgoing ? 'To ' : ''}{who}: {m.subject || 'No subject'}. {when(m.date)}"
+            aria-label="{m.seen ? '' : 'Unread. '}{outgoing ? 'To ' : ''}{who}: {m.subject || 'No subject'}. {when(m.date)}{m.count > 1 ? `. ${m.count} messages` : ''}{from ? `. ${from.name}` : ''}"
             onclick={() => open(id)}></button>
           <span class="face t{tone(who)}" aria-hidden="true">{initials(who)}</span>
           <button type="button" class="tick" role="checkbox" aria-checked={picked.has(id)} aria-label="Select {m.subject}" tabindex="-1" onclick={() => toggle(id)}><Icon name="check" /></button>
-          <span class="who">{who}</span>
+          <span class="who">{#if from}<i class="dot c{from.color}" title={from.name}></i>{/if}<span>{who}</span>{#if m.count > 1}<small>{m.count}</small>{/if}</span>
           <time>{when(m.date)}</time>
           <span class="sub"><b>{m.subject || "No subject"}</b> {m.snippet}</span>
           <span class="end">
@@ -128,9 +131,10 @@
   .tick[aria-checked="true"] :global(.i) { opacity: 1; }
   .row:hover .tick, .picking .tick { opacity: 1; }
   .row:hover .face, .picking .face { opacity: 0; }
-  .who { grid-area: who; }
+  .who { grid-area: who; display: flex; align-items: center; gap: 0.45rem; }
+  .who small { flex: none; color: var(--dim); font-size: 0.93rem; font-weight: 550; font-variant-numeric: tabular-nums; }
   .sub { grid-area: sub; color: var(--dim); }
-  .who, .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .who span, .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub b { font-weight: 450; color: var(--ink); margin-right: 0.4rem; }
   time { grid-area: time; text-align: right; color: var(--dim); font-size: 0.93rem; font-variant-numeric: tabular-nums; }
   .end { grid-area: end; display: flex; gap: 0.3rem; justify-self: end; color: var(--dim); }

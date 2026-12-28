@@ -32,34 +32,53 @@ struct AccountInfo {
     #[serde(flatten)]
     settings: Settings,
     status: Status,
+    color: u8,
+    refresh_secs: u32,
 }
 
 #[tauri::command(async)]
 fn accounts(core: Core) -> Result<Vec<AccountInfo>> {
-    let all = store::accounts(&core.db())?;
+    let all = store::accounts(&core.read())?;
     Ok(all
         .into_iter()
         .map(|a| AccountInfo {
             id: a.id,
             status: core.status(a.id),
             settings: a.settings,
+            color: a.color,
+            refresh_secs: a.refresh_secs,
         })
         .collect())
 }
 
 #[tauri::command(async)]
 fn boxes(core: Core, account: i64) -> Result<Vec<MailBox>> {
-    store::boxes(&core.db(), account)
+    store::boxes(&core.read(), account)
+}
+
+#[tauri::command(async)]
+fn unread(core: Core) -> Result<Vec<(i64, i64)>> {
+    store::unread(&core.read())
 }
 
 #[tauri::command(async)]
 fn list(core: Core, account: i64, key: String) -> Result<List> {
-    store::list(&core.db(), account, &key)
+    store::list(&core.read(), account, &key)
 }
 
 #[tauri::command(async)]
-fn rows(core: Core, ids: Vec<i64>) -> Result<Vec<Line>> {
-    store::rows(&core.db(), &ids)
+fn search(core: Core, account: i64, key: String, text: String) -> Result<List> {
+    store::search(&core.read(), account, &key, &text)
+}
+
+#[tauri::command(async)]
+fn thread(core: Core, id: i64) -> Result<Vec<Line>> {
+    store::thread(&core.read(), id)
+}
+
+#[tauri::command(async)]
+fn rows(core: Core, ids: Vec<i64>, whole: bool) -> Result<Vec<Line>> {
+    store::rows(&core.read(), &ids, whole)
 }
 
 #[derive(Serialize)]
@@ -84,14 +103,24 @@ async fn origin(core: Core<'_>, id: i64) -> Result<message::Origin> {
 }
 
 #[tauri::command]
-async fn act(core: Core<'_>, ids: Vec<i64>, action: Action) -> Result<()> {
-    core.act(&ids, action).await
+async fn act(core: Core<'_>, ids: Vec<i64>, action: Action, whole: bool) -> Result<()> {
+    core.act(&ids, action, whole).await
 }
 
-#[tauri::command]
-async fn refresh(core: Core<'_>, account: i64) -> Result<()> {
-    core.refresh(account).await;
-    Ok(())
+#[tauri::command(async)]
+fn refresh(core: Core, account: i64) {
+    core.kick(account);
+}
+
+/// The network is back.
+#[tauri::command(async)]
+fn reconnect(core: Core) {
+    core.reconnect();
+}
+
+#[tauri::command(async)]
+fn set_interval(core: Core, account: i64, secs: u32) -> Result<()> {
+    core.set_interval(account, secs)
 }
 
 #[tauri::command(async)]
@@ -110,8 +139,11 @@ async fn add_account(
     settings: Settings,
     password: String,
 ) -> std::result::Result<i64, Refused> {
-    core.add_account(settings, &zeroize::Zeroizing::new(password))
-        .await
+    let id = core
+        .add_account(settings, &zeroize::Zeroizing::new(password))
+        .await?;
+    core.watch(id);
+    Ok(id)
 }
 
 #[tauri::command]
@@ -252,14 +284,10 @@ fn main() {
             std::fs::create_dir_all(&dir)?;
             creds::init()?;
             let handle = app.handle().clone();
-            let core = Engine::new(db::open(&dir.join("talaria.db"))?, move |event| {
+            let core = Engine::new(&dir.join("talaria.db"), move |event| {
                 let _ = handle.emit("core", event);
-            })
-            .map_err(|f| f.message)?;
-            for a in store::accounts(&core.db()).map_err(|f| f.message)? {
-                let core = core.clone();
-                tauri::async_runtime::spawn(async move { core.refresh(a.id).await });
-            }
+            })?;
+            tauri::async_runtime::block_on(async { core.start() }).map_err(|f| f.message)?;
             app.manage(core);
             let handle = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -278,12 +306,17 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             accounts,
             boxes,
+            unread,
             list,
+            search,
+            thread,
             rows,
             open_message,
             origin,
             act,
             refresh,
+            reconnect,
+            set_interval,
             allow_images,
             detect_settings,
             add_account,

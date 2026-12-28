@@ -44,6 +44,10 @@ show only the dot; the name is in the open message and is read out by screen rea
 | Composer | Enter from its docked edge, fade in | 200 ms |
 | Undo send | Bar shrinks over the chosen delay, with the seconds as text | 5 to 60 s |
 
+**Conversations.** One list row per conversation, with the number of messages behind the name. The open
+message is unfolded; the others are single lines around it. A new reply is added without moving what is
+being read. Search lists single messages and opens the one that was found, inside its conversation.
+
 **States.** Loading shows row outlines. Empty says why and offers one action. Offline, expired sign-in
 and connection errors appear as one bar above the mail, naming the account and the fix; the other
 accounts keep working.

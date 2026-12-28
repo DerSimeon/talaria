@@ -2,7 +2,7 @@
   import { api, type Refused, type Server, type Settings } from "./api";
   import Icon from "./Icon.svelte";
 
-  let { added }: { added: (id: number) => void } = $props();
+  let { added, cancel }: { added: (id: number) => void; cancel?: () => void } = $props();
 
   let step = $state<"who" | "servers">("who");
   let busy = $state(false);
@@ -54,7 +54,7 @@
 
 <main>
   <div class="card">
-    <h1>Add your email account</h1>
+    <h1>{cancel ? "Add another account" : "Add your email account"}</h1>
     {#if step === "who"}
       <form onsubmit={find}>
         <label class="field"><span>Email address</span>
@@ -62,6 +62,7 @@
           <input type="email" bind:value={s.email} required autofocus autocomplete="off" spellcheck="false" /></label>
         <label class="field"><span>Your name</span><input bind:value={s.from_name} autocomplete="off" /><small>People see this next to your address.</small></label>
         <button class="tb main" disabled={busy}>{busy ? "Looking for settings…" : "Continue"}</button>
+        {#if cancel}<button type="button" class="tb" disabled={busy} onclick={cancel}>Cancel</button>{/if}
         <p class="hint">Talaria asks your mail domain and Mozilla’s public directory for the server settings. They see the part after the @, never your full address.</p>
       </form>
     {:else}

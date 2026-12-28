@@ -25,13 +25,15 @@ fn files() -> PathBuf {
 }
 
 async fn server() -> Mail {
+    let free = [(); 4].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    server_on(free.map(|l| l.local_addr().unwrap().port())).await
+}
+
+async fn server_on(ports: [u16; 4]) -> Mail {
     let jar = files().join("greenmail-2.1.19.jar");
     assert!(jar.exists(), "run `bun run mailserver --prepare` first");
     let root = std::fs::read(files().join("server.der")).unwrap();
     crate::tls::TEST_ROOTS.lock().unwrap().push(root);
-    let free = [(); 4].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    let ports = free.each_ref().map(|l| l.local_addr().unwrap().port());
-    drop(free);
     let mut java = Command::new("java");
     for (name, port) in ["smtp", "smtps", "imap", "imaps"].iter().zip(ports) {
         java.arg(format!("-Dgreenmail.{name}.port={port}"));
@@ -105,7 +107,7 @@ impl Drop for App {
 async fn app(s: Settings) -> App {
     creds::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let core = Engine::new(crate::db::open(&dir.path().join("t.db")).unwrap(), |_| {}).unwrap();
+    let core = Engine::new(&dir.path().join("t.db"), |_| {}).unwrap();
     let id = core.add_account(s, "secret").await.unwrap();
     core.refresh(id).await;
     assert!(core.status(id).fail.is_none(), "{:?}", core.status(id));
@@ -119,7 +121,7 @@ async fn app(s: Settings) -> App {
 impl App {
     fn mail(&self, key: &str) -> Vec<store::Line> {
         let db = self.core.db();
-        store::rows(&db, &store::list(&db, self.id, key).unwrap().ids).unwrap()
+        store::rows(&db, &store::list(&db, self.id, key).unwrap().ids, true).unwrap()
     }
     fn draft(&self, to: &str, subject: &str) -> Draft {
         Draft {
@@ -182,7 +184,12 @@ async fn send_receive_reply_and_file() {
     ann.wait("copy in Sent", |a| a.mail("sent").len() == 1)
         .await;
     ann.core.refresh(ann.id).await;
-    let sent = ann.mail("sent");
+    // The single message: its conversation also holds the unread BCC copy.
+    let sent = {
+        let db = ann.core.db();
+        let ids = store::list(&db, ann.id, "sent").unwrap().ids;
+        store::rows(&db, &ids, false).unwrap()
+    };
     assert_eq!(
         (sent.len(), sent[0].seen, sent[0].to.as_str()),
         (1, true, "Bob")
@@ -237,16 +244,16 @@ async fn flags_and_moves_reach_the_server() {
         id(&a, "inbox", "m1"),
         id(&a, "inbox", "m2"),
     );
-    a.core.act(&[m0], Action::Read).await.unwrap();
-    a.core.act(&[m0, m1], Action::Star).await.unwrap();
-    a.core.act(&[m1], Action::Archive).await.unwrap(); // creates the folder
-    a.core.act(&[m2], Action::Trash).await.unwrap();
+    a.core.act(&[m0], Action::Read, true).await.unwrap();
+    a.core.act(&[m0, m1], Action::Star, true).await.unwrap();
+    a.core.act(&[m1], Action::Archive, true).await.unwrap(); // creates the folder
+    a.core.act(&[m2], Action::Trash, true).await.unwrap();
     a.wait("moved mail", |a| {
         a.mail("archive").len() == 1 && a.mail("trash").len() == 1
     })
     .await;
     a.core
-        .act(&[id(&a, "trash", "m2")], Action::Erase)
+        .act(&[id(&a, "trash", "m2")], Action::Erase, true)
         .await
         .unwrap();
 
@@ -262,9 +269,12 @@ async fn flags_and_moves_reach_the_server() {
     assert_eq!(b.mail("starred").len(), 2);
 
     // And changes made there arrive here.
-    b.core.act(&[inbox[0].id], Action::Unread).await.unwrap();
     b.core
-        .act(&[b.mail("archive")[0].id], Action::Inbox)
+        .act(&[inbox[0].id], Action::Unread, true)
+        .await
+        .unwrap();
+    b.core
+        .act(&[b.mail("archive")[0].id], Action::Inbox, true)
         .await
         .unwrap();
     a.core.refresh(a.id).await;
@@ -298,7 +308,7 @@ async fn wrong_passwords_and_lost_connections_are_told_apart() {
     );
     assert_eq!(
         a.core
-            .act(&[kept[0].id], Action::Star)
+            .act(&[kept[0].id], Action::Star, true)
             .await
             .unwrap_err()
             .kind,
@@ -331,4 +341,109 @@ async fn an_untrusted_certificate_stops_the_connection() {
     let refused = Engine::check(&s, "secret").await.unwrap_err();
     assert_eq!(refused.incoming.unwrap().kind, Kind::Tls);
     assert_eq!(refused.outgoing.unwrap().kind, Kind::Tls);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_mail_is_pushed_and_accounts_do_not_hold_each_other_up() {
+    let (one, two) = tokio::join!(server(), server());
+    creds::init().unwrap();
+    let a = app(one.settings("ann", Tls::Implicit)).await;
+    let mut s = two.settings("bob", Tls::Implicit);
+    s.name = "Second".into();
+    let second = a.core.add_account(s.clone(), "secret").await.unwrap();
+    let twice = a.core.add_account(s, "secret").await.unwrap_err();
+    assert!(twice.incoming.unwrap().message.contains("already"));
+
+    // The next regular check is five minutes away, so only push can be this fast.
+    a.core.start().unwrap();
+    a.wait("first syncs", |a| {
+        a.core.status(a.id).synced && a.core.status(second).synced
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.core
+        .send(a.draft("ann@example.test", "pushed"))
+        .await
+        .unwrap();
+    a.wait("pushed mail", |a| a.mail("inbox").len() == 1).await;
+    let mut d = a.draft("bob@example.test", "to the other");
+    d.account = second;
+    a.core.send(d).await.unwrap();
+    a.wait("mail in both", |a| {
+        store::list(&a.core.read(), 0, "inbox").unwrap().ids.len() == 2
+    })
+    .await;
+
+    // One server goes away: that account says so, the other keeps receiving.
+    let ports = one.ports;
+    drop(one);
+    a.core.kick(a.id);
+    a.wait("offline", |a| {
+        a.core
+            .status(a.id)
+            .fail
+            .is_some_and(|f| f.kind == Kind::Offline)
+    })
+    .await;
+    let mut d = a.draft("bob@example.test", "still here");
+    d.account = second;
+    a.core.send(d).await.unwrap();
+    a.wait("mail in the healthy account", |a| {
+        store::list(&a.core.read(), second, "inbox")
+            .unwrap()
+            .ids
+            .len()
+            == 2
+    })
+    .await;
+    assert!(a.core.status(second).fail.is_none());
+
+    // It comes back by itself.
+    let _one = server_on(ports).await;
+    a.wait("recovery", |a| a.core.status(a.id).fail.is_none())
+        .await;
+    let all: Vec<i64> = store::list(&a.core.read(), 0, "inbox").unwrap().ids;
+    a.core.act(&all, Action::Read, true).await.unwrap();
+    a.core.remove_account(second).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_is_handled_as_one() {
+    let mail = server().await;
+    let a = app(mail.settings("ann", Tls::Implicit)).await;
+    a.core
+        .send(a.draft("ann@example.test", "Plan"))
+        .await
+        .unwrap();
+    a.core.refresh(a.id).await;
+    let mut d = a.draft("ann@example.test", "Re: Plan");
+    d.reply_to = Some(a.mail("inbox")[0].id);
+    a.core.send(d).await.unwrap();
+    a.wait("copy in Sent", |a| {
+        let db = a.core.db();
+        db.query_row("SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'sent'", [], |r| r.get::<_, i64>(0)).unwrap() == 2
+    })
+    .await;
+    a.core.refresh(a.id).await;
+    let inbox = a.mail("inbox");
+    assert_eq!((inbox.len(), inbox[0].count, inbox[0].seen), (1, 2, false));
+    a.core
+        .act(&[inbox[0].id], Action::Read, true)
+        .await
+        .unwrap();
+    assert!(a.mail("inbox")[0].seen);
+    a.core
+        .act(&[inbox[0].id], Action::Archive, true)
+        .await
+        .unwrap();
+    a.wait("archived", |a| a.mail("archive").len() == 1).await;
+    assert!(a.mail("inbox").is_empty(), "both messages moved");
+    assert_eq!(a.mail("sent").len(), 1, "my own copies stay in Sent");
+    assert_eq!(a.mail("archive")[0].count, 2);
+}
+
+#[test]
+fn retries_slow_down() {
+    let secs: Vec<u64> = (0..8).map(|n| backoff(n).as_secs()).collect();
+    assert_eq!(secs, [5, 10, 20, 40, 80, 160, 300, 300]);
 }

@@ -42,11 +42,11 @@ const server = Bun.spawn(["java", `-Dgreenmail.tls.keystore.file=${store}`, "-Dg
 process.on("SIGINT", () => server.kill());
 
 /** Plain SMTP to the local server; the app itself never does this. */
-async function deliver(mail: string[]) {
+async function deliver(mail: string[], to = "ann") {
   for (let i = 0; ; i++) {
     try {
       await new Promise<void>((resolve, reject) => {
-        const steps = ["EHLO localhost", ...mail.flatMap((m) => ["MAIL FROM:<seed@example.test>", "RCPT TO:<ann@example.test>", "DATA", m.replace(/\r?\n/g, "\r\n") + "\r\n."]), "QUIT"];
+        const steps = ["EHLO localhost", ...mail.flatMap((m) => ["MAIL FROM:<seed@example.test>", `RCPT TO:<${to}@example.test>`, "DATA", m.replace(/\r?\n/g, "\r\n") + "\r\n."]), "QUIT"];
         let text = "";
         const socket = Bun.connect({ hostname: "127.0.0.1", port: 3025, socket: {
           data(s, chunk) {
@@ -81,6 +81,13 @@ await deliver([
   `From: Fernhill Library <loans@example.test>\nTo: ann@example.test\nSubject: Two books are due on Friday\nMessage-ID: <2@seed>\nDate: ${at(3)}\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=r\n\n--r\nContent-Type: text/html; charset=utf-8\n\n<style>h1{color:#0b7265}</style><h1>Two books are due</h1><p>Renew them <a href="https://example.test/renew">online</a> or <a href="mailto:loans@example.test">write to us</a>.</p><img src="cid:dot@seed" width="60" height="20" alt="inline"><img src="https://example.test/track.png" alt="remote"><script>document.title="broken"</script>\n--r\nContent-Type: image/png\nContent-ID: <dot@seed>\nContent-Transfer-Encoding: base64\nContent-Disposition: inline\n\n${png}\n--r--`,
   ...Array.from({ length: Number(process.env.SEED ?? 40) }, (_, i) => `From: ${["Priya Nand", "Jonas Lindqvist", "Ines Okafor", "Elin Marsh"][i % 4]} <p${i % 4}@example.test>\nTo: ann@example.test\nSubject: Note ${i + 1}\nMessage-ID: <n${i}@seed>\nDate: ${at(6 + i * 9)}\nContent-Type: text/plain; charset=utf-8\n\nThis is note number ${i + 1}.`),
 ]);
-console.log(`Ready. ann@example.test, password "secret", IMAP localhost:3993, SMTP localhost:3465, both TLS.
+const talk = (n: number, from: string, text: string) =>
+  `From: ${from}\nTo: bob@example.test\nSubject: ${n > 1 ? "Re: " : ""}Boat 4 has a cracked rigger\nMessage-ID: <t${n}@seed>\n${n > 1 ? `In-Reply-To: <t${n - 1}@seed>\nReferences: <t1@seed>\n` : ""}Date: ${at(9 - n)}\nContent-Type: text/${n === 7 ? "html" : "plain"}; charset=utf-8\n\n${n === 7 ? `<p>${text}</p>` : text}`;
+await deliver([
+  ...["Found it this morning, bow side, second seat.", "Can it wait until Saturday?", "No, please keep it on the rack.", "I can drive it to the workshop.", "You need the trailer key.", "It hangs in the club house.", "Got the key, thank you."]
+    .map((text, i) => talk(i + 1, i % 2 ? "Jonas Lindqvist <p1@example.test>" : "Ines Okafor <p2@example.test>", text)),
+  `From: Harbour Office <office@example.test>\nTo: bob@example.test\nSubject: Mooring fees 2027\nMessage-ID: <h1@seed>\nDate: ${at(30)}\nContent-Type: text/plain; charset=utf-8\n\nThe fees stay the same.`,
+], "bob");
+console.log(`Ready. ann@example.test and bob@example.test, password "secret", IMAP localhost:3993, SMTP localhost:3465, both TLS.
 Start the app with TALARIA_TEST_CA=${cert}`);
 await server.exited;

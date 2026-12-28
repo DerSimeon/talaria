@@ -2,17 +2,19 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Header;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, sleep, sleep_until};
 use zeroize::Zeroizing;
 
 use crate::error::{Fail, Kind, Result};
-use crate::imap::{self, Conn};
+use crate::imap::{self, Conn, Mark};
 use crate::message::{self, Origin, View};
 use crate::store::{self, Draft, Role, Server, Settings, StoredFolder};
 use crate::{creds, smtp};
@@ -39,6 +41,8 @@ pub enum Event {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
     pub syncing: bool,
+    /// At least one sync finished since Talaria started.
+    pub synced: bool,
     pub fail: Option<Fail>,
 }
 
@@ -64,8 +68,11 @@ pub struct Refused {
 
 #[derive(Default)]
 struct Live {
-    syncing: tokio::sync::Mutex<()>,
-    again: AtomicBool,
+    /// The connection for syncing, kept between syncs. While idle, the watcher holds it.
+    syncing: tokio::sync::Mutex<Option<Conn>>,
+    /// Ends the watcher's rest.
+    wake: tokio::sync::Notify,
+    watcher: Mutex<Option<tokio::task::AbortHandle>>,
     status: Mutex<Status>,
     /// The connection for what the user does. Sync has its own, so a click never waits for a long
     /// download. Sync also takes this lock while it reads flags: otherwise an old listing could undo
@@ -75,6 +82,7 @@ struct Live {
 
 pub struct Engine {
     db: Mutex<Connection>,
+    reader: Mutex<Connection>,
     live: Mutex<HashMap<i64, Arc<Live>>>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -103,10 +111,15 @@ fn files_sent_mail(outgoing: &Server) -> bool {
 }
 
 impl Engine {
-    pub fn new(db: Connection, emit: impl Fn(Event) + Send + Sync + 'static) -> Result<Arc<Self>> {
-        store::recover_outbox(&db)?;
+    pub fn new(
+        path: &Path,
+        emit: impl Fn(Event) + Send + Sync + 'static,
+    ) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error>> {
+        let db = crate::db::open(path)?;
+        store::recover_outbox(&db).map_err(|f| f.message)?;
         Ok(Arc::new(Engine {
             db: Mutex::new(db),
+            reader: Mutex::new(crate::db::open_reader(path)?),
             live: Mutex::default(),
             emit: Box::new(emit),
         }))
@@ -114,6 +127,11 @@ impl Engine {
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
         lock(&self.db)
+    }
+
+    /// For the interface: reading never waits for a sync that is writing.
+    pub fn read(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.reader)
     }
 
     fn live(&self, account: i64) -> Arc<Live> {
@@ -171,6 +189,21 @@ impl Engine {
         s: Settings,
         password: &str,
     ) -> std::result::Result<i64, Refused> {
+        let known = store::accounts(&self.db()).unwrap_or_default();
+        let same = |a: &store::Account| {
+            a.settings.email.eq_ignore_ascii_case(&s.email)
+                && a.settings
+                    .incoming
+                    .host
+                    .eq_ignore_ascii_case(&s.incoming.host)
+                && a.settings.incoming.user == s.incoming.user
+        };
+        if known.iter().any(same) {
+            return Err(Refused {
+                incoming: Some(Fail::other("This account is already in Talaria.")),
+                outgoing: None,
+            });
+        }
         Self::check(&s, password).await?;
         let refused = |f: Fail| Refused {
             incoming: Some(f),
@@ -198,12 +231,25 @@ impl Engine {
         Self::check(&a.settings, password).await?;
         creds::set(&a.secret, password).map_err(|e| refused(e.into()))?;
         *self.live(account).ops.lock().await = None;
+        self.kick(account);
+        Ok(())
+    }
+
+    pub fn set_interval(&self, account: i64, secs: u32) -> Result<()> {
+        self.db().execute(
+            "UPDATE accounts SET refresh_secs = ?2 WHERE id = ?1",
+            params![account, secs.clamp(60, 86_400)],
+        )?;
+        self.kick(account);
         Ok(())
     }
 
     pub fn remove_account(&self, account: i64) -> Result<()> {
         let a = store::account(&self.db(), account)?;
         creds::delete(&a.secret)?;
+        if let Some(w) = lock(&self.live(account).watcher).take() {
+            w.abort();
+        }
         self.db()
             .execute("DELETE FROM accounts WHERE id = ?1", [account])?;
         lock(&self.live).remove(&account);
@@ -213,49 +259,189 @@ impl Engine {
 
     // ---- sync
 
-    /// Runs one sync at a time per account. A request during a sync causes one more afterwards.
-    pub async fn refresh(&self, account: i64) {
-        let live = self.live(account);
-        live.again.store(true, SeqCst);
-        while live.again.load(SeqCst) {
-            let Ok(_running) = live.syncing.try_lock() else {
-                return;
-            };
-            while live.again.swap(false, SeqCst) {
-                self.set_status(
-                    account,
-                    Status {
-                        syncing: true,
-                        fail: None,
-                    },
-                );
-                let fail = self.sync(account, &live).await.err();
-                self.set_status(
-                    account,
-                    Status {
-                        syncing: false,
-                        fail,
-                    },
-                );
+    /// Starts looking after every account, and notices when the PC was asleep.
+    pub fn start(self: &Arc<Self>) -> Result<()> {
+        for a in store::accounts(&self.db())? {
+            self.watch(a.id);
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let before = SystemTime::now();
+                sleep(Duration::from_secs(20)).await;
+                if before.elapsed().is_ok_and(|d| d.as_secs() > 60) {
+                    me.reconnect();
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Keeps one account up to date until it is removed.
+    pub fn watch(self: &Arc<Self>, account: i64) {
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let live = me.live(account);
+            let mut failures = 0;
+            loop {
+                me.refresh(account).await;
+                match me.status(account).fail.map(|f| f.kind) {
+                    None => {
+                        failures = 0;
+                        me.rest(account, &live).await;
+                    }
+                    // Trying a refused password again and again gets accounts locked.
+                    Some(Kind::Auth) => live.wake.notified().await,
+                    Some(_) => {
+                        tokio::select! {
+                            () = sleep(backoff(failures)) => {}
+                            () = live.wake.notified() => {}
+                        }
+                        failures += 1;
+                    }
+                }
+            }
+        });
+        if let Some(old) = lock(&self.live(account).watcher).replace(task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    /// Asks for a sync now. During a sync, this causes one more afterwards.
+    pub fn kick(&self, account: i64) {
+        self.live(account).wake.notify_one();
+    }
+
+    /// After sleep, or when the network is back: open connections are likely dead.
+    pub fn reconnect(&self) {
+        let all: Vec<_> = lock(&self.live)
+            .iter()
+            .map(|(id, live)| (*id, live.clone()))
+            .collect();
+        for (account, live) in all {
+            if let Ok(mut slot) = live.ops.try_lock() {
+                *slot = None;
+            }
+            if self
+                .status(account)
+                .fail
+                .is_none_or(|f| f.kind != Kind::Auth)
+            {
+                live.wake.notify_one();
             }
         }
     }
 
-    async fn sync(&self, account: i64, live: &Live) -> Result<()> {
-        let (s, password) = self.login(account)?;
-        let mut conn = imap::connect(&s.incoming, &password).await?;
+    pub async fn refresh(&self, account: i64) {
+        let live = self.live(account);
+        let mut slot = live.syncing.lock().await;
+        let synced = self.status(account).synced;
+        self.set_status(
+            account,
+            Status {
+                syncing: true,
+                synced,
+                fail: self.status(account).fail,
+            },
+        );
+        let fail = self.sync(account, &live, &mut slot).await.err();
+        if fail.is_some() {
+            *slot = None;
+        }
+        self.set_status(
+            account,
+            Status {
+                syncing: false,
+                synced: synced || fail.is_none(),
+                fail,
+            },
+        );
+    }
+
+    async fn sync(&self, account: i64, live: &Live, slot: &mut Option<Conn>) -> Result<()> {
+        let conn = self.ready(account, slot).await?;
         let found = conn.folders().await?;
         let folders = store::save_folders(&mut self.db(), account, &found)?;
         self.changed(account);
         for f in &folders {
-            let missing = {
-                let _quiet = live.ops.lock().await;
-                self.compare(account, &mut conn, f).await?
-            };
-            self.download(account, &mut conn, f, &missing).await?;
+            self.sync_folder(account, live, conn, f, false).await?;
         }
-        conn.logout().await;
         self.file_sent(account).await
+    }
+
+    async fn sync_folder(
+        &self,
+        account: i64,
+        live: &Live,
+        conn: &mut Conn,
+        f: &StoredFolder,
+        quick: bool,
+    ) -> Result<()> {
+        let found = {
+            let _quiet = live.ops.lock().await;
+            self.compare(account, conn, f, quick).await?
+        };
+        self.download(account, conn, f, found).await
+    }
+
+    /// Waits for the next full sync. Until then the server reports new mail in the inbox at once,
+    /// if it can.
+    async fn rest(&self, account: i64, live: &Live) {
+        let secs = store::account(&self.db(), account).map_or(300, |a| a.refresh_secs);
+        let started = Instant::now();
+        let due = started + Duration::from_secs(secs.into());
+        let conn = live.syncing.lock().await.take();
+        if let Some(conn) = conn
+            && conn.can_idle
+        {
+            match self.listen(account, live, conn, due).await {
+                Ok(conn) => {
+                    *live.syncing.lock().await = Some(conn);
+                    return;
+                }
+                // Lost after a while: sync again now, which reconnects or reports the problem.
+                Err(_) if started.elapsed() > Duration::from_secs(60) => return,
+                // Lost at once: this server does not take IDLE well, so do not hammer it.
+                Err(_) => {}
+            }
+        }
+        tokio::select! {
+            () = sleep_until(due) => {}
+            () = live.wake.notified() => {}
+        }
+    }
+
+    async fn listen(
+        &self,
+        account: i64,
+        live: &Live,
+        mut conn: Conn,
+        due: Instant,
+    ) -> Result<Conn> {
+        let gone = || Fail::other("This account has no inbox.");
+        let inbox = store::folders(&self.db(), account)?
+            .into_iter()
+            .find(|f| f.role == Some(Role::Inbox))
+            .ok_or_else(gone)?;
+        loop {
+            // Also reopens the inbox, which IDLE then watches. Costs next to nothing if it is unchanged.
+            conn.forget_news();
+            self.sync_folder(account, live, &mut conn, &inbox, true)
+                .await?;
+            let stop = async {
+                tokio::select! {
+                    () = sleep_until(due) => {}
+                    () = live.wake.notified() => {}
+                }
+            };
+            let (back, changed) = conn.idle(stop).await?;
+            conn = back;
+            if !changed {
+                return Ok(conn);
+            }
+            // Changes come in bursts.
+            sleep(Duration::from_millis(300)).await;
+        }
     }
 
     async fn compare(
@@ -263,13 +449,16 @@ impl Engine {
         account: i64,
         conn: &mut Conn,
         f: &StoredFolder,
-    ) -> Result<Vec<(u32, u32)>> {
-        let (validity, listed) = conn.listing(&f.path).await?;
-        let (missing, changed) = store::apply_listing(&mut self.db(), f.id, validity, &listed)?;
+        quick: bool,
+    ) -> Result<(Mark, Vec<(u32, u32)>)> {
+        let known = store::mark(&self.db(), f.id)?;
+        let (mark, listing) = conn.listing(&f.path, known, quick).await?;
+        let (missing, changed) =
+            store::apply_listing(&mut self.db(), f.id, mark.validity, &listing)?;
         if changed {
             self.changed(account);
         }
-        Ok(missing)
+        Ok((mark, missing))
     }
 
     /// The folder must be the one `compare` just opened.
@@ -278,9 +467,9 @@ impl Engine {
         account: i64,
         conn: &mut Conn,
         f: &StoredFolder,
-        missing: &[(u32, u32)],
+        (mark, missing): (Mark, Vec<(u32, u32)>),
     ) -> Result<()> {
-        let mut rest = missing;
+        let mut rest = &missing[..];
         while !rest.is_empty() {
             let mut bytes = 0;
             let fits = |&&(_, size): &&(u32, u32)| {
@@ -307,7 +496,7 @@ impl Engine {
             }
             self.changed(account);
         }
-        Ok(())
+        store::set_mark(&self.db(), f.id, &mark)
     }
 
     /// Reuses the open connection if it still answers.
@@ -356,15 +545,39 @@ impl Engine {
 
     // ---- what the user does with messages
 
-    pub async fn act(self: &Arc<Self>, ids: &[i64], action: Action) -> Result<()> {
-        let places = store::places(&self.db(), ids)?;
+    /// With `whole`, each id stands for its conversation: reading and unstarring reach all of it,
+    /// moving and deleting only what is in the same folder. Failing in one account does not keep the
+    /// others from being done; the first problem is reported.
+    pub async fn act(self: &Arc<Self>, ids: &[i64], action: Action, whole: bool) -> Result<()> {
+        let mut all = Vec::new();
+        for &id in ids {
+            if !whole || matches!(action, Action::Unread | Action::Star) {
+                all.push(id);
+                continue;
+            }
+            let members = store::members(&self.db(), id)?;
+            let home = members.iter().find(|m| m.id == id).map(|m| m.folder);
+            let wanted = members.iter().filter(|m| match action {
+                Action::Read => !m.seen,
+                Action::Unstar => m.flagged,
+                _ => Some(m.folder) == home,
+            });
+            all.extend(wanted.map(|m| m.id));
+        }
+        all.sort_unstable();
+        all.dedup();
+        let places = store::places(&self.db(), &all)?;
+        let mut problem = None;
         for p in places {
             let mut slot = self.live(p.account).ops.clone().lock_owned().await;
-            let done = self.act_in(&p, action, &mut slot).await;
-            if done.is_err() {
-                *slot = None;
-            }
-            let target = done?;
+            let target = match self.act_in(&p, action, &mut slot).await {
+                Ok(target) => target,
+                Err(f) => {
+                    *slot = None;
+                    problem.get_or_insert(f);
+                    continue;
+                }
+            };
             self.changed(p.account);
             if let Some(f) = target {
                 // Fetches the moved messages under their new uids. Failing here loses nothing.
@@ -376,13 +589,13 @@ impl Engine {
                 });
             }
         }
-        Ok(())
+        problem.map_or(Ok(()), Err)
     }
 
     async fn pull(&self, account: i64, f: &StoredFolder, slot: &mut Option<Conn>) -> Result<()> {
         let conn = self.ready(account, slot).await?;
-        let missing = self.compare(account, conn, f).await?;
-        self.download(account, conn, f, &missing).await
+        let found = self.compare(account, conn, f, true).await?;
+        self.download(account, conn, f, found).await
     }
 
     async fn act_in(
@@ -428,7 +641,7 @@ impl Engine {
 
     /// The raw message, downloaded first if only its headers are here.
     pub async fn raw(&self, id: i64) -> Result<Vec<u8>> {
-        if let Some(raw) = store::source(&self.db(), id)? {
+        if let Some(raw) = store::source(&self.read(), id)? {
             return Ok(raw);
         }
         let gone = || Fail::other("This message is no longer in the folder.");
@@ -453,7 +666,7 @@ impl Engine {
     pub async fn view(&self, id: i64) -> Result<(View, bool)> {
         let view = message::view(&self.raw(id).await?)
             .ok_or_else(|| Fail::other("This message is damaged and cannot be shown."))?;
-        let allowed = store::images_allowed(&self.db(), &view.from.addr)?;
+        let allowed = store::images_allowed(&self.read(), &view.from.addr)?;
         Ok((view, allowed))
     }
 
@@ -685,6 +898,11 @@ fn with_bcc(d: &Draft, raw: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(raw);
     out
+}
+
+/// 5 s, 10 s, 20 s and so on, up to 5 minutes.
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs((5 << failures.min(6)).min(300))
 }
 
 #[cfg(all(test, windows))]

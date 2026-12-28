@@ -1,13 +1,13 @@
 //! Every query on the local cache that is not a migration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Fail, Result};
-use crate::imap::{Fetched, Flags, Folder, Listed};
+use crate::imap::{Fetched, Flags, Folder, Listing, Mark};
 use crate::message::{self, Person};
 
 pub fn now() -> i64 {
@@ -54,11 +54,13 @@ pub struct Account {
     pub id: i64,
     pub settings: Settings,
     pub secret: String,
+    pub color: u8,
+    pub refresh_secs: u32,
 }
 
 pub fn accounts(db: &Connection) -> Result<Vec<Account>> {
     let mut q = db.prepare_cached(
-        "SELECT id, name, from_name, email, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret
+        "SELECT id, name, from_name, email, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color, refresh_secs
          FROM accounts ORDER BY position, id",
     )?;
     let server = |r: &Row, at: usize| {
@@ -80,6 +82,8 @@ pub fn accounts(db: &Connection) -> Result<Vec<Account>> {
                 outgoing: server(r, 8)?,
             },
             secret: r.get(12)?,
+            color: r.get(13)?,
+            refresh_secs: r.get(14)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -92,15 +96,22 @@ pub fn account(db: &Connection, id: i64) -> Result<Account> {
         .ok_or_else(|| Fail::other("This account no longer exists."))
 }
 
+/// How many account colours app.css defines.
+const COLORS: u8 = 6;
+
 pub fn add_account(db: &Connection, s: &Settings, secret: &str) -> Result<i64> {
+    let used: Vec<u8> = accounts(db)?.iter().map(|a| a.color).collect();
+    let color = (0..COLORS)
+        .min_by_key(|c| used.iter().filter(|u| *u == c).count())
+        .unwrap_or(0);
     db.execute(
-        "INSERT INTO accounts (name, from_name, email, auth, in_protocol, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret)
-         VALUES (?1, ?2, ?3, 'password', 'imap', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO accounts (name, from_name, email, auth, in_protocol, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color)
+         VALUES (?1, ?2, ?3, 'password', 'imap', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             s.name, s.from_name, s.email,
             s.incoming.host, s.incoming.port, s.incoming.tls.word(), s.incoming.user,
             s.outgoing.host, s.outgoing.port, s.outgoing.tls.word(), s.outgoing.user,
-            secret
+            secret, color
         ],
     )?;
     Ok(db.last_insert_rowid())
@@ -160,15 +171,47 @@ pub fn folders(db: &Connection, account: i64) -> Result<Vec<StoredFolder>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What `Conn::listing` compares with: the folder's mark and the number of messages in the cache.
+pub fn mark(db: &Connection, folder: i64) -> Result<Option<(Mark, u32)>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT uid_validity, uid_next, mod_seq, hidden, (SELECT count(*) FROM messages WHERE folder_id = ?1)
+             FROM folders WHERE id = ?1 AND uid_validity IS NOT NULL AND uid_next IS NOT NULL",
+        )?
+        .query_row([folder], |r| {
+            let mark = Mark {
+                validity: r.get(0)?,
+                uid_next: r.get(1)?,
+                mod_seq: r.get::<_, Option<i64>>(2)?.map(|n| n as u64),
+                hidden: r.get(3)?,
+            };
+            Ok((mark, r.get(4)?))
+        })
+        .optional()?)
+}
+
+/// Only once everything the listing named is downloaded: a sync that is cut short must look again.
+pub fn set_mark(db: &Connection, folder: i64, m: &Mark) -> Result<()> {
+    db.execute(
+        "UPDATE folders SET uid_next = ?2, mod_seq = ?3, hidden = ?4 WHERE id = ?1 AND uid_validity = ?5",
+        params![folder, m.uid_next, m.mod_seq.map(|n| n as i64), m.hidden, m.validity],
+    )?;
+    Ok(())
+}
+
 /// Brings the cache in line with what the server lists. Returns what is still to be downloaded as
-/// (uid, size), newest first, and whether anything visible changed. Comparing whole sets, instead of
-/// asking for "newer than", means a sync that was cut short repairs itself.
+/// (uid, size), newest first, and whether anything visible changed.
 pub fn apply_listing(
     db: &mut Connection,
     folder: i64,
     validity: u32,
-    listed: &[Listed],
+    listing: &Listing,
 ) -> Result<(Vec<(u32, u32)>, bool)> {
+    let (listed, all) = match listing {
+        Listing::Same => return Ok((Vec::new(), false)),
+        Listing::Changes(l) => (l, false),
+        Listing::All(l) => (l, true),
+    };
     let tx = db.transaction()?;
     let mut changed = false;
     let known: Option<u32> = tx
@@ -183,25 +226,35 @@ pub fn apply_listing(
         // The server renumbered its messages, so the stored uids mean nothing now.
         changed |= tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder])? > 0;
         tx.execute(
-            "UPDATE folders SET uid_validity = ?2 WHERE id = ?1",
+            "UPDATE folders SET uid_validity = ?2, uid_next = NULL WHERE id = ?1",
             params![folder, validity],
         )?;
     }
-    let mut local: HashMap<u32, (i64, Flags)> = {
+    let read = |r: &Row| {
+        let flags = Flags {
+            seen: r.get(2)?,
+            flagged: r.get(3)?,
+            answered: r.get(4)?,
+            deleted: false,
+        };
+        Ok((r.get::<_, u32>(0)?, (r.get::<_, i64>(1)?, flags)))
+    };
+    let mut local: HashMap<u32, (i64, Flags)> = HashMap::new();
+    if all {
         let mut q = tx.prepare_cached(
             "SELECT uid, id, seen, flagged, answered FROM messages WHERE folder_id = ?1",
         )?;
-        let rows = q.query_map([folder], |r| {
-            let flags = Flags {
-                seen: r.get(2)?,
-                flagged: r.get(3)?,
-                answered: r.get(4)?,
-                deleted: false,
-            };
-            Ok((r.get(0)?, (r.get(1)?, flags)))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+        for row in q.query_map([folder], read)? {
+            local.extend([row?]);
+        }
+    } else {
+        let mut q = tx.prepare_cached(
+            "SELECT uid, id, seen, flagged, answered FROM messages WHERE folder_id = ?1 AND uid = ?2",
+        )?;
+        for m in listed {
+            local.extend(q.query_row(params![folder, m.uid], read).optional()?);
+        }
+    }
     let mut missing = Vec::new();
     for m in listed.iter().filter(|m| !m.flags.deleted) {
         match local.remove(&m.uid) {
@@ -233,8 +286,13 @@ pub fn add_messages(
     size: Option<&HashMap<u32, u32>>,
 ) -> Result<()> {
     let tx = db.transaction()?;
+    let account: i64 = tx.query_row(
+        "SELECT account_id FROM folders WHERE id = ?1",
+        [folder],
+        |r| r.get(0),
+    )?;
     for m in mail {
-        let s = message::summarize(&m.raw);
+        let s = &m.summary;
         // A date in the future would pin the message to the top of the list for good.
         let date = s
             .date
@@ -246,14 +304,14 @@ pub fn add_messages(
             .unwrap_or(m.raw.len() as u32);
         let added = tx
             .prepare_cached(
-                "INSERT OR IGNORE INTO messages (folder_id, uid, message_id, subject, from_name, from_addr, to_text, date, seen, flagged, answered, has_files, size, snippet)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT OR IGNORE INTO messages (folder_id, uid, message_id, subject, from_name, from_addr, to_text, date, seen, flagged, answered, has_files, size, snippet, thread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?
             .execute(params![
                 folder, m.uid, s.message_id, s.subject, s.from.name, s.from.addr, s.to_text, date,
                 m.flags.seen, m.flags.flagged, m.flags.answered,
                 // Only files make a message this large.
-                s.has_files || !whole, bytes, s.snippet
+                s.has_files || !whole, bytes, s.snippet, thread_of(&tx, account, s)?
             ])?;
         if added == 1 {
             let id = tx.last_insert_rowid();
@@ -261,10 +319,50 @@ pub fn add_messages(
                 tx.prepare_cached("INSERT INTO sources (message_id, raw) VALUES (?1, ?2)")?
                     .execute(params![id, m.raw])?;
             }
-            index(&tx, id, &s)?;
+            index(&tx, id, s)?;
         }
     }
     Ok(tx.commit()?)
+}
+
+/// Finds the conversation of a message by the Message-IDs it names. Mail arrives newest first, so a
+/// message can turn out to be the link between conversations that looked separate: they are joined.
+fn thread_of(db: &Connection, account: i64, s: &message::Summary) -> Result<i64> {
+    let ids: Vec<&String> = s.message_id.iter().chain(&s.refs).collect();
+    let mut known: Vec<i64> = Vec::new();
+    for id in &ids {
+        known.extend(
+            db.prepare_cached("SELECT thread FROM thread_refs WHERE account_id = ?1 AND ref = ?2")?
+                .query_row(params![account, id], |r| r.get::<_, i64>(0))
+                .optional()?,
+        );
+    }
+    known.sort_unstable();
+    known.dedup();
+    let thread = match known.first() {
+        Some(t) => *t,
+        None => {
+            db.prepare_cached("INSERT INTO threads (account_id) VALUES (?1)")?
+                .execute([account])?;
+            db.last_insert_rowid()
+        }
+    };
+    for old in known.iter().skip(1) {
+        for sql in [
+            "UPDATE messages SET thread = ?1 WHERE thread = ?2",
+            "UPDATE thread_refs SET thread = ?1 WHERE thread = ?2",
+        ] {
+            db.prepare_cached(sql)?.execute([thread, *old])?;
+        }
+        db.execute("DELETE FROM threads WHERE id = ?1", [old])?;
+    }
+    for id in ids {
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO thread_refs (account_id, ref, thread) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![account, id, thread])?;
+    }
+    Ok(thread)
 }
 
 fn index(db: &Connection, id: i64, s: &message::Summary) -> Result<()> {
@@ -314,11 +412,12 @@ pub struct Box {
     pub count: i64,
 }
 
+/// Account 0 stands for all accounts, here and in `list` and `search`.
 /// The standard folders always exist here; on the server they are created when first needed.
 pub fn boxes(db: &Connection, account: i64) -> Result<Vec<Box>> {
     let mut q = db.prepare_cached(
         "SELECT f.id, f.name, f.role, (SELECT count(*) FROM messages m WHERE m.folder_id = f.id AND (m.seen = 0 OR f.role = 'drafts'))
-         FROM folders f WHERE f.account_id = ?1 ORDER BY f.name COLLATE NOCASE",
+         FROM folders f WHERE f.account_id = ?1 OR (?1 = 0 AND f.role IS NOT NULL) ORDER BY f.name COLLATE NOCASE",
     )?;
     let rows = q.query_map([account], |r| {
         let role = r
@@ -342,8 +441,8 @@ pub fn boxes(db: &Connection, account: i64) -> Result<Vec<Box>> {
         ("trash", "Trash"),
         ("junk", "Junk"),
     ] {
-        let at = found.iter().position(|b| b.key == key);
-        let count = at.map_or(0, |i| found.remove(i).count);
+        let count = found.iter().filter(|b| b.key == key).map(|b| b.count).sum();
+        found.retain(|b| b.key != key);
         out.push(Box {
             key: key.into(),
             name: name.into(),
@@ -355,14 +454,28 @@ pub fn boxes(db: &Connection, account: i64) -> Result<Vec<Box>> {
     Ok(out)
 }
 
+/// Unread messages in the inbox of every account that has any.
+pub fn unread(db: &Connection) -> Result<Vec<(i64, i64)>> {
+    let mut q = db.prepare_cached(
+        "SELECT f.account_id, count(*) FROM folders f JOIN messages m ON m.folder_id = f.id
+         WHERE f.role = 'inbox' AND m.seen = 0 GROUP BY f.account_id",
+    )?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Newest first. `threads` runs alongside, so that an open conversation can be followed when a new
+/// reply takes its place in the list.
 #[derive(Debug, Default, Serialize)]
 pub struct List {
     pub ids: Vec<i64>,
     pub dates: Vec<i64>,
+    pub threads: Vec<i64>,
 }
 
-/// Ids and dates only: small enough to send whole for 50,000 messages, so the list can be laid out
-/// at once and load its visible rows with `rows`.
+/// One entry per conversation: its newest message in this folder. Drafts are listed one by one.
+/// Numbers only: small enough to send whole for 50,000 messages, so the list can be laid out at
+/// once and load its visible rows with `rows`.
 pub fn list(db: &Connection, account: i64, key: &str) -> Result<List> {
     let (filter, value) = match key.strip_prefix("f:") {
         Some(id) => ("m.folder_id = CAST(?2 AS INTEGER)", id),
@@ -373,21 +486,129 @@ pub fn list(db: &Connection, account: i64, key: &str) -> Result<List> {
         None => ("f.role = ?2", key),
     };
     let mut q = db.prepare_cached(&format!(
-        "SELECT m.id, m.date FROM messages m JOIN folders f ON f.id = m.folder_id
-         WHERE f.account_id = ?1 AND {filter} ORDER BY m.date DESC, m.id DESC"
+        "SELECT m.id, m.date, m.thread FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE (?1 = 0 OR f.account_id = ?1) AND {filter} ORDER BY m.date DESC, m.uid DESC"
     ))?;
     let mut out = List::default();
+    let mut seen = HashSet::new();
     let mut rows = q.query(params![account, value])?;
     while let Some(r) = rows.next()? {
-        out.ids.push(r.get(0)?);
-        out.dates.push(r.get(1)?);
+        let thread = r.get(2)?;
+        if key == "drafts" || seen.insert(thread) {
+            out.ids.push(r.get(0)?);
+            out.dates.push(r.get(1)?);
+            out.threads.push(thread);
+        }
     }
     Ok(out)
+}
+
+/// Every message containing all the words, or words starting with them. Trash and Junk are searched
+/// only when `key` says one of them is open.
+pub fn search(db: &Connection, account: i64, key: &str, text: &str) -> Result<List> {
+    // Quoted, so that nothing typed is read as search syntax.
+    let words: Vec<String> = text
+        .split_whitespace()
+        .filter(|w| w.contains(char::is_alphanumeric))
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    let mut out = List::default();
+    if words.is_empty() {
+        return Ok(out);
+    }
+    let apart = if matches!(key, "trash" | "junk") {
+        key
+    } else {
+        ""
+    };
+    let mut q = db.prepare_cached(
+        "SELECT m.id, m.date, m.thread, f.account_id, m.message_id
+         FROM search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id
+         WHERE search MATCH ?1 AND (?2 = 0 OR f.account_id = ?2)
+           AND CASE WHEN ?3 = '' THEN coalesce(f.role, '') NOT IN ('trash', 'junk') ELSE f.role = ?3 END
+         ORDER BY m.date DESC, f.role = 'inbox' DESC, m.uid DESC",
+    )?;
+    // Some services list one message in several folders.
+    let mut seen: HashSet<(i64, String)> = HashSet::new();
+    let mut rows = q.query(params![words.join(" "), account, apart])?;
+    while let Some(r) = rows.next()? {
+        if let Some(id) = r.get::<_, Option<String>>(4)?
+            && !seen.insert((r.get(3)?, id))
+        {
+            continue;
+        }
+        out.ids.push(r.get(0)?);
+        out.dates.push(r.get(1)?);
+        out.threads.push(r.get(2)?);
+    }
+    Ok(out)
+}
+
+pub struct Member {
+    pub id: i64,
+    pub folder: i64,
+    pub seen: bool,
+    pub flagged: bool,
+    message_id: Option<String>,
+}
+
+/// The conversation as seen from one of its messages, oldest first. Trash, Junk and Drafts stay
+/// apart: from outside they are left out, and inside Trash or Junk only that folder counts.
+pub fn members(db: &Connection, id: i64) -> Result<Vec<Member>> {
+    let mut q = db.prepare_cached(
+        "SELECT m.id, m.folder_id, m.seen, m.flagged, m.message_id
+         FROM messages me JOIN folders mine ON mine.id = me.folder_id
+         JOIN messages m ON m.thread = me.thread JOIN folders f ON f.id = m.folder_id
+         WHERE me.id = ?1 AND CASE coalesce(mine.role, '')
+             WHEN 'drafts' THEN m.id = me.id
+             WHEN 'trash' THEN f.id = mine.id
+             WHEN 'junk' THEN f.id = mine.id
+             ELSE coalesce(f.role, '') NOT IN ('trash', 'junk', 'drafts') END
+         ORDER BY m.date, m.uid",
+    )?;
+    let rows = q.query_map([id], |r| {
+        Ok(Member {
+            id: r.get(0)?,
+            folder: r.get(1)?,
+            seen: r.get(2)?,
+            flagged: r.get(3)?,
+            message_id: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Leaves out second copies, such as the one in Sent of a message to oneself. The copy in the folder
+/// of `id` stays.
+fn distinct(all: Vec<Member>, id: i64) -> Vec<Member> {
+    let home = all.iter().find(|m| m.id == id).map(|m| m.folder);
+    let mut best: HashMap<String, i64> = HashMap::new();
+    for m in &all {
+        if let Some(key) = &m.message_id {
+            let kept = best.entry(key.clone()).or_insert(m.id);
+            if m.id == id || (Some(m.folder) == home && *kept != id) {
+                *kept = m.id;
+            }
+        }
+    }
+    all.into_iter()
+        .filter(|m| m.message_id.as_ref().is_none_or(|k| best[k] == m.id))
+        .collect()
+}
+
+/// The messages of the conversation around `id`, oldest first.
+pub fn thread(db: &Connection, id: i64) -> Result<Vec<Line>> {
+    let ids: Vec<i64> = distinct(members(db, id)?, id)
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    rows(db, &ids, false)
 }
 
 #[derive(Debug, Serialize)]
 pub struct Line {
     pub id: i64,
+    pub account: i64,
     pub from: Person,
     pub to: String,
     pub subject: String,
@@ -397,15 +618,18 @@ pub struct Line {
     pub flagged: bool,
     pub answered: bool,
     pub files: bool,
+    /// Messages in the conversation. 1 when single messages are listed.
+    pub count: usize,
 }
 
-pub fn rows(db: &Connection, ids: &[i64]) -> Result<Vec<Line>> {
+/// With `whole`, each line stands for the conversation of its message.
+pub fn rows(db: &Connection, ids: &[i64], whole: bool) -> Result<Vec<Line>> {
     let mut q = db.prepare_cached(
-        "SELECT id, from_name, from_addr, to_text, subject, snippet, date, seen, flagged, answered, has_files
-         FROM messages WHERE id = ?1",
+        "SELECT m.id, m.from_name, m.from_addr, m.to_text, m.subject, m.snippet, m.date, m.seen, m.flagged, m.answered, m.has_files, f.account_id
+         FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
     )?;
     let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
+    for &id in ids {
         let line = q.query_row([id], |r| {
             Ok(Line {
                 id: r.get(0)?,
@@ -421,9 +645,20 @@ pub fn rows(db: &Connection, ids: &[i64]) -> Result<Vec<Line>> {
                 flagged: r.get(8)?,
                 answered: r.get(9)?,
                 files: r.get(10)?,
+                account: r.get(11)?,
+                count: 1,
             })
         });
-        out.extend(line.optional()?);
+        let Some(mut line) = line.optional()? else {
+            continue;
+        };
+        if whole {
+            let all = members(db, id)?;
+            line.seen = all.iter().all(|m| m.seen);
+            line.flagged = all.iter().any(|m| m.flagged);
+            line.count = distinct(all, id).len();
+        }
+        out.push(line);
     }
     Ok(out)
 }
@@ -565,6 +800,7 @@ pub fn recover_outbox(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imap::Listed;
 
     fn db() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
@@ -599,12 +835,8 @@ mod tests {
     }
 
     fn mail(uid: u32, date: &str) -> Fetched {
-        Fetched {
-            uid,
-            flags: Flags::default(),
-            received: 1000,
-            raw: format!("Subject: s{uid}\r\n{date}\r\nhello").into_bytes(),
-        }
+        let raw = format!("Subject: s{uid}\r\n{date}\r\nhello").into_bytes();
+        Fetched::new(uid, Flags::default(), 1000, raw)
     }
 
     #[test]
@@ -621,7 +853,7 @@ mod tests {
             &mut db,
             f,
             7,
-            &[listed(1, false), listed(2, false), listed(3, false)],
+            &Listing::All(vec![listed(1, false), listed(2, false), listed(3, false)]),
         )
         .unwrap();
         assert_eq!(missing, [(3, 10), (2, 10), (1, 10)], "newest first");
@@ -632,7 +864,7 @@ mod tests {
             &mut db,
             f,
             7,
-            &[listed(1, false), listed(2, false), listed(3, false)],
+            &Listing::All(vec![listed(1, false), listed(2, false), listed(3, false)]),
         )
         .unwrap();
         assert_eq!((missing.len(), changed), (2, false));
@@ -646,16 +878,18 @@ mod tests {
             },
             ..listed(2, false)
         };
-        let (missing, changed) = apply_listing(&mut db, f, 7, &[gone, listed(3, true)]).unwrap();
+        let (missing, changed) =
+            apply_listing(&mut db, f, 7, &Listing::All(vec![gone, listed(3, true)])).unwrap();
         assert!(missing.is_empty() && changed);
-        let left = rows(&db, &list(&db, 1, "inbox").unwrap().ids).unwrap();
+        let left = rows(&db, &list(&db, 1, "inbox").unwrap().ids, true).unwrap();
         assert_eq!(
             (left.len(), left[0].subject.as_str(), left[0].seen),
             (1, "s3", true)
         );
 
         // The server renumbered: the same uid is another message now.
-        let (missing, changed) = apply_listing(&mut db, f, 8, &[listed(3, false)]).unwrap();
+        let (missing, changed) =
+            apply_listing(&mut db, f, 8, &Listing::All(vec![listed(3, false)])).unwrap();
         assert_eq!((missing.len(), changed), (1, true));
 
         // A folder that disappears takes its mail with it.
@@ -697,5 +931,193 @@ mod tests {
             ["failed", "uncertain"],
             "nothing is left that would be sent without asking"
         );
+    }
+
+    /// Folders of account 1: 1 inbox, 2 sent, 3 trash.
+    fn three(db: &mut Connection) -> [i64; 3] {
+        let f = |path: &str, role| Folder {
+            path: path.into(),
+            name: path.into(),
+            role: Some(role),
+        };
+        let all = [
+            f("INBOX", Role::Inbox),
+            f("Sent", Role::Sent),
+            f("Trash", Role::Trash),
+        ];
+        let got = save_folders(db, 1, &all).unwrap();
+        [got[0].id, got[1].id, got[2].id]
+    }
+
+    fn talk(uid: u32, head: &str) -> Fetched {
+        let date = format!("Date: Mon, 5 Jan 2026 10:{uid:02}:00 +0000\r\n{head}");
+        mail(uid, &date)
+    }
+
+    #[test]
+    fn conversations_form_in_any_order() {
+        let (_dir, mut db) = db();
+        let [inbox, sent, trash] = three(&mut db);
+        // Newest first, as sync delivers. 4 and 1 share nothing until 2 links them.
+        add_messages(
+            &mut db,
+            inbox,
+            &[talk(4, "Message-ID: <d@x>\r\nIn-Reply-To: <c@x>\r\n")],
+            None,
+        )
+        .unwrap();
+        add_messages(&mut db, inbox, &[talk(1, "Message-ID: <a@x>\r\n")], None).unwrap();
+        add_messages(
+            &mut db,
+            inbox,
+            &[talk(5, "Subject: other\r\n"), talk(6, "")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(list(&db, 1, "inbox").unwrap().ids.len(), 4);
+        add_messages(
+            &mut db,
+            sent,
+            &[talk(2, "Message-ID: <c@x>\r\nReferences: <a@x>\r\n")],
+            None,
+        )
+        .unwrap();
+        let l = list(&db, 1, "inbox").unwrap();
+        assert_eq!(
+            l.ids.len(),
+            3,
+            "messages without a Message-ID stay on their own"
+        );
+        let head = rows(&db, &l.ids[2..], true).unwrap().remove(0);
+        assert_eq!(
+            (head.subject.as_str(), head.count, head.seen),
+            ("s4", 3, false)
+        );
+        let subjects = |id| -> Vec<String> {
+            thread(&db, id)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.subject)
+                .collect()
+        };
+        assert_eq!(subjects(head.id), ["s1", "s2", "s4"]);
+
+        // A second copy of one message counts once, and Trash stays apart.
+        add_messages(&mut db, sent, &[talk(4, "Message-ID: <d@x>\r\n")], None).unwrap();
+        add_messages(&mut db, trash, &[talk(9, "In-Reply-To: <a@x>\r\n")], None).unwrap();
+        let again = rows(&db, &[head.id], true).unwrap().remove(0);
+        assert_eq!(again.count, 3);
+        assert_eq!(
+            thread(&db, head.id).unwrap()[2].id,
+            head.id,
+            "the copy that is open stays"
+        );
+        let binned = list(&db, 1, "trash").unwrap().ids;
+        assert_eq!(thread(&db, binned[0]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn accounts_share_a_list_but_not_conversations() {
+        let (_dir, mut db) = db();
+        let s = account(&db, 1).unwrap().settings;
+        assert_eq!(add_account(&db, &s, "k2").unwrap(), 2);
+        assert_eq!(accounts(&db).unwrap()[1].color, 1, "a colour of its own");
+        let [inbox, ..] = three(&mut db);
+        let other = [Folder {
+            path: "INBOX".into(),
+            name: "Inbox".into(),
+            role: Some(Role::Inbox),
+        }];
+        let second = save_folders(&mut db, 2, &other).unwrap()[0].id;
+        for f in [inbox, second] {
+            add_messages(&mut db, f, &[talk(1, "Message-ID: <a@x>\r\n")], None).unwrap();
+        }
+        assert_eq!(list(&db, 0, "inbox").unwrap().ids.len(), 2);
+        assert_eq!(list(&db, 2, "inbox").unwrap().ids.len(), 1);
+        assert_eq!(boxes(&db, 0).unwrap()[0].count, 2);
+        assert_eq!(unread(&db).unwrap(), [(1, 1), (2, 1)]);
+        assert_eq!(search(&db, 0, "inbox", "hello").unwrap().ids.len(), 2);
+        assert_eq!(search(&db, 2, "inbox", "hello").unwrap().ids.len(), 1);
+    }
+
+    #[test]
+    fn search_takes_words_literally() {
+        let (_dir, mut db) = db();
+        let [inbox, _, trash] = three(&mut db);
+        let from = "From: Zoë Müller <zoe.m@example.test>\r\n";
+        add_messages(&mut db, inbox, &[talk(1, from), talk(2, "")], None).unwrap();
+        add_messages(&mut db, trash, &[talk(3, from)], None).unwrap();
+        let hits = |key: &str, q: &str| search(&db, 1, key, q).unwrap().ids.len();
+        assert_eq!(
+            hits("inbox", "zoe"),
+            1,
+            "accents do not matter, Trash is left out"
+        );
+        assert_eq!(hits("trash", "zoe"), 1);
+        assert_eq!(
+            hits("inbox", "hel mül"),
+            1,
+            "beginnings of words, all of them"
+        );
+        assert_eq!(hits("inbox", "zoe.m@example.test"), 1);
+        for odd in [
+            "\"", "hello\"", "NOT", "a OR", "subject:", "*", "(", "-", "hello -", "",
+        ] {
+            assert!(search(&db, 1, "inbox", odd).is_ok(), "{odd}");
+        }
+        assert_eq!(
+            hits("inbox", "hello NOT zoe"),
+            0,
+            "NOT is a word like any other"
+        );
+    }
+
+    /// cargo test many -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn many_messages() {
+        use std::time::Instant;
+        let (dir, mut db) = db();
+        let [inbox, ..] = three(&mut db);
+        let word = |n: u32| format!("w{}", n.wrapping_mul(2_654_435_761) >> 19);
+        for start in (0..50_000u32).step_by(1000) {
+            let batch: Vec<Fetched> = (start..start + 1000)
+                .map(|n| {
+                    let body: Vec<String> = (0..80).map(|i| word(n * 80 + i)).collect();
+                    let raw = format!(
+                        "Message-ID: <{n}@x>\r\nReferences: <{}@x>\r\nFrom: P{} <p@x.test>\r\nSubject: Report {n}\r\n\r\nhello {}",
+                        n - n % 3, n % 300, body.join(" ")
+                    );
+                    Fetched::new(n + 1, Flags::default(), 1_600_000_000 + i64::from(n) * 600, raw.into_bytes())
+                })
+                .collect();
+            add_messages(&mut db, inbox, &batch, None).unwrap();
+        }
+        let db = crate::db::open_reader(&dir.path().join("t.db")).unwrap();
+        let time = |what: &str, f: &dyn Fn() -> usize| {
+            f();
+            let mut runs: Vec<_> = (0..9)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_micros()
+                })
+                .collect();
+            runs.sort_unstable();
+            println!(
+                "{what}: {} hits, median {} us, worst {} us",
+                f(),
+                runs[4],
+                runs[8]
+            );
+        };
+        time("list", &|| list(&db, 0, "inbox").unwrap().ids.len());
+        for q in ["w77", "report 499", "w1", "w", "hello", "h"] {
+            time(q, &|| search(&db, 0, "inbox", q).unwrap().ids.len());
+        }
+        let ids = list(&db, 0, "inbox").unwrap().ids;
+        time("30 rows", &|| rows(&db, &ids[..30], true).unwrap().len());
+        time("boxes", &|| boxes(&db, 0).unwrap().len());
+        time("unread", &|| unread(&db).unwrap().len());
     }
 }

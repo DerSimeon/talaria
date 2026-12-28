@@ -16,6 +16,8 @@ pub struct Person {
 #[derive(Debug, Default)]
 pub struct Summary {
     pub message_id: Option<String>,
+    /// Message-IDs of the conversation this message belongs to.
+    pub refs: Vec<String>,
     pub subject: String,
     pub from: Person,
     pub to_text: String,
@@ -110,8 +112,17 @@ pub fn summarize(raw: &[u8]) -> Summary {
             }
         };
         let body = text_of(&m);
+        let mut refs: Vec<String> = [m.references(), m.in_reply_to()]
+            .into_iter()
+            .flatten()
+            .flat_map(|l| l.iter().map(str::to_owned))
+            .collect();
+        if refs.len() > 100 {
+            refs.drain(1..refs.len() - 99);
+        }
         Some(Summary {
             message_id: m.message_id().map(str::to_owned),
+            refs,
             subject: cut(&plain(m.subject().unwrap_or_default()), 1000),
             from: people(m.from()).into_iter().next().unwrap_or_default(),
             to_text: cut(&to.iter().map(label).collect::<Vec<_>>().join(", "), 200),

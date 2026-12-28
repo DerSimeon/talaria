@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use async_imap::types::{Flag, Name, NameAttribute};
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::types::{Flag, Name, NameAttribute, UnsolicitedResponse};
 use async_imap::{Client, Session, error::Error};
 use futures_util::StreamExt;
 use tokio::net::TcpStream;
@@ -10,6 +11,7 @@ use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Fail, Kind, Result};
+use crate::message::{Summary, summarize};
 use crate::store::{Role, Server, Tls};
 use crate::tls;
 
@@ -20,6 +22,28 @@ pub struct Conn {
     host: String,
     can_move: bool,
     can_expunge_uid: bool,
+    pub can_idle: bool,
+    /// Messages in the folder when it was last opened.
+    exists: u32,
+}
+
+/// A folder as it was when the cache last held all of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mark {
+    pub validity: u32,
+    pub uid_next: u32,
+    /// Goes up with every change, on servers with CONDSTORE.
+    pub mod_seq: Option<u64>,
+    /// Marked as deleted, so not in the cache.
+    pub hidden: u32,
+}
+
+#[derive(Debug)]
+pub enum Listing {
+    Same,
+    /// Only what is new or changed. Nothing else is gone.
+    Changes(Vec<Listed>),
+    All(Vec<Listed>),
 }
 
 pub struct Folder {
@@ -36,6 +60,7 @@ pub struct Flags {
     pub deleted: bool,
 }
 
+#[derive(Debug)]
 pub struct Listed {
     pub uid: u32,
     pub size: u32,
@@ -47,6 +72,20 @@ pub struct Fetched {
     pub flags: Flags,
     pub received: i64,
     pub raw: Vec<u8>,
+    pub summary: Summary,
+}
+
+impl Fetched {
+    /// Parses here, so that it never happens while the database is locked.
+    pub fn new(uid: u32, flags: Flags, received: i64, raw: Vec<u8>) -> Self {
+        Fetched {
+            uid,
+            flags,
+            received,
+            summary: summarize(&raw),
+            raw,
+        }
+    }
 }
 
 fn flags(f: &async_imap::types::Fetch) -> Flags {
@@ -141,6 +180,8 @@ pub async fn connect(server: &Server, password: &str) -> Result<Conn> {
     Ok(Conn {
         can_move: caps.has_str("MOVE"),
         can_expunge_uid: caps.has_str("UIDPLUS"),
+        can_idle: caps.has_str("IDLE"),
+        exists: 0,
         session,
         host: host.to_owned(),
     })
@@ -225,32 +266,121 @@ impl Conn {
         Ok(out)
     }
 
-    /// Opens a folder read-only and returns its uid validity with every message's flags and size.
-    pub async fn listing(&mut self, path: &str) -> Result<(u32, Vec<Listed>)> {
+    /// Opens a folder read-only and reports how it differs from `known`, of which the cache holds
+    /// `count` messages. `quick` skips flag changes made elsewhere if finding them would mean
+    /// reading the whole folder.
+    pub async fn listing(
+        &mut self,
+        path: &str,
+        known: Option<(Mark, u32)>,
+        quick: bool,
+    ) -> Result<(Mark, Listing)> {
         let host = self.host.clone();
         let mailbox = within(&host, self.session.examine(path)).await?;
-        let mut out = Vec::with_capacity(mailbox.exists as usize);
-        if mailbox.exists > 0 {
-            let mut stream = within(
-                &host,
-                self.session.uid_fetch("1:*", "(UID FLAGS RFC822.SIZE)"),
-            )
-            .await?;
-            while let Some(item) = timeout(WAIT, stream.next())
-                .await
-                .map_err(|_| Fail::timeout(&host))?
-            {
-                let f = item.map_err(|e| fail(&host, e))?;
-                if let Some(uid) = f.uid {
-                    out.push(Listed {
-                        uid,
-                        size: f.size.unwrap_or(0),
-                        flags: flags(&f),
-                    });
+        self.exists = mailbox.exists;
+        let mut now = Mark {
+            validity: mailbox.uid_validity.unwrap_or(0),
+            uid_next: mailbox.uid_next.unwrap_or(0),
+            mod_seq: mailbox.highest_modseq.filter(|n| *n > 0),
+            hidden: 0,
+        };
+        if mailbox.exists == 0 {
+            return Ok((now, Listing::All(Vec::new())));
+        }
+        if let Some((old, count)) = known
+            && old.validity == now.validity
+            && old.uid_next > 0
+            && now.uid_next > 0
+        {
+            now.hidden = old.hidden;
+            let complete = |new: usize| count + old.hidden + new as u32 == mailbox.exists;
+            let found = match (old.mod_seq, now.mod_seq) {
+                (Some(a), Some(b)) if a == b && old.uid_next == now.uid_next && complete(0) => {
+                    return Ok((now, Listing::Same));
                 }
+                (Some(a), Some(_)) => {
+                    let since = format!(" (CHANGEDSINCE {a})");
+                    Some(self.flags_of("1:*", &since).await?)
+                }
+                _ if quick && old.uid_next == now.uid_next => Some(Vec::new()),
+                _ if quick => {
+                    // n:* always returns the last message, even when it is older than n.
+                    let mut found = self.flags_of(&format!("{}:*", old.uid_next), "").await?;
+                    found.retain(|m| m.uid >= old.uid_next);
+                    Some(found)
+                }
+                _ => None,
+            };
+            if let Some(found) = found
+                && !found.iter().any(|m| m.flags.deleted)
+                && complete(found.iter().filter(|m| m.uid >= old.uid_next).count())
+            {
+                return Ok((now, Listing::Changes(found)));
             }
         }
-        Ok((mailbox.uid_validity.unwrap_or(0), out))
+        let all = self.flags_of("1:*", "").await?;
+        now.hidden = all.iter().filter(|m| m.flags.deleted).count() as u32;
+        Ok((now, Listing::All(all)))
+    }
+
+    async fn flags_of(&mut self, uids: &str, since: &str) -> Result<Vec<Listed>> {
+        let host = self.host.clone();
+        let query = format!("(UID FLAGS RFC822.SIZE){since}");
+        let mut out = Vec::new();
+        let mut stream = within(&host, self.session.uid_fetch(uids, query)).await?;
+        while let Some(item) = timeout(WAIT, stream.next())
+            .await
+            .map_err(|_| Fail::timeout(&host))?
+        {
+            let f = item.map_err(|e| fail(&host, e))?;
+            // Without a size it is a flag change the server mentions on the side.
+            if let (Some(uid), Some(size)) = (f.uid, f.size) {
+                out.push(Listed {
+                    uid,
+                    size,
+                    flags: flags(&f),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forgets what the server mentioned so far. Call before `listing`, then `idle` knows what
+    /// happened in between.
+    pub fn forget_news(&self) {
+        while self.session.unsolicited_responses.try_recv().is_ok() {}
+    }
+
+    /// Waits until the open folder changes or `stop` finishes. Returns whether it changed.
+    pub async fn idle(self, stop: impl Future<Output = ()>) -> Result<(Conn, bool)> {
+        let news = self.session.unsolicited_responses.clone();
+        let mut handle = self.session.idle();
+        within(&self.host, handle.init()).await?;
+        let mut changed = false;
+        while let Ok(n) = news.try_recv() {
+            changed |= match n {
+                UnsolicitedResponse::Exists(n) => n != self.exists,
+                UnsolicitedResponse::Expunge(_) => true,
+                _ => false,
+            };
+        }
+        if !changed {
+            let (wait, _interrupt) = handle.wait();
+            tokio::select! {
+                end = wait => changed = match end.map_err(|e| fail(&self.host, e))? {
+                    IdleResponse::NewData(_) => true,
+                    IdleResponse::Timeout => false,
+                    IdleResponse::ManualInterrupt => return Err(fail(&self.host, Error::ConnectionLost)),
+                },
+                () = stop => {}
+            }
+        }
+        // Short, because after sleep this connection is usually dead.
+        let session = timeout(Duration::from_secs(8), handle.done())
+            .await
+            .map_err(|_| Fail::timeout(&self.host))?
+            .map_err(|e| fail(&self.host, e))?;
+        Ok((Conn { session, ..self }, changed))
     }
 
     /// Downloads from the open folder without marking anything as read.
@@ -273,12 +403,8 @@ impl Conn {
             let f = item.map_err(|e| fail(&host, e))?;
             let raw = if headers_only { f.header() } else { f.body() };
             if let (Some(uid), Some(raw)) = (f.uid, raw) {
-                out.push(Fetched {
-                    uid,
-                    flags: flags(&f),
-                    received: f.internal_date().map_or(0, |d| d.timestamp()),
-                    raw: raw.to_vec(),
-                });
+                let received = f.internal_date().map_or(0, |d| d.timestamp());
+                out.push(Fetched::new(uid, flags(&f), received, raw.to_vec()));
             }
         }
         Ok(out)
@@ -508,5 +634,105 @@ mod tests {
                 .message
                 .contains("app password")
         );
+    }
+
+    /// Answers EXAMINE and FETCH from a script and records what was asked.
+    async fn scripted(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (Conn, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (listener, acceptor) = tls::test_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
+            s.write_all(b"* OK hi\r\n").await.unwrap();
+            let mut answers = answers.into_iter();
+            let mut line = String::new();
+            while s.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                let before = match command.split(' ').next().unwrap() {
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1 IDLE CONDSTORE\r\n",
+                    "LOGIN" => "",
+                    _ => {
+                        log.lock().unwrap().push(command.to_owned());
+                        let (starts, answer) =
+                            answers.next().expect("one more command than expected");
+                        assert!(command.starts_with(starts), "{command}");
+                        answer
+                    }
+                };
+                s.write_all(format!("{before}{tag} OK done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                line.clear();
+            }
+        });
+        let server = Server {
+            host: "localhost".into(),
+            port,
+            tls: Tls::Implicit,
+            user: "u".into(),
+        };
+        (connect(&server, "pw").await.unwrap(), asked)
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_folder_is_not_read_again() {
+        const OPEN: &str = "* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 10] ok\r\n* OK [HIGHESTMODSEQ 50] ok\r\n";
+        const NEWER: &str = "* 4 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n* OK [HIGHESTMODSEQ 60] ok\r\n";
+        const TWO: &str = "* 1 FETCH (UID 4 FLAGS (\\Seen) RFC822.SIZE 9 MODSEQ (55))\r\n* 4 FETCH (UID 10 FLAGS () RFC822.SIZE 9 MODSEQ (60))\r\n";
+        const PLAIN: &str = "* 4 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 11] ok\r\n";
+        let (mut c, asked) = scripted(vec![
+            ("EXAMINE", OPEN),
+            ("EXAMINE", NEWER),
+            (
+                "UID FETCH 1:* (UID FLAGS RFC822.SIZE) (CHANGEDSINCE 50)",
+                TWO,
+            ),
+            // One message fewer than the cache expects: something was deleted, so read everything.
+            ("EXAMINE", NEWER),
+            (
+                "UID FETCH 1:* (UID FLAGS RFC822.SIZE) (CHANGEDSINCE 50)",
+                TWO,
+            ),
+            ("UID FETCH 1:* (UID FLAGS RFC822.SIZE)", TWO),
+            // Without CONDSTORE a quick look asks for new messages only, a full one for all.
+            ("EXAMINE", PLAIN),
+            ("UID FETCH 10:* (UID FLAGS RFC822.SIZE)", TWO),
+            ("EXAMINE", PLAIN),
+            ("UID FETCH 1:* (UID FLAGS RFC822.SIZE)", TWO),
+        ])
+        .await;
+        let mark = Mark {
+            validity: 7,
+            uid_next: 10,
+            mod_seq: Some(50),
+            hidden: 1,
+        };
+        let plain = Mark {
+            mod_seq: None,
+            ..mark
+        };
+        let (_, a) = c.listing("INBOX", Some((mark, 2)), false).await.unwrap();
+        assert!(matches!(a, Listing::Same));
+        let (now, b) = c.listing("INBOX", Some((mark, 2)), false).await.unwrap();
+        assert!(
+            matches!(&b, Listing::Changes(l) if l.len() == 2 && l[0].flags.seen),
+            "{b:?}"
+        );
+        assert_eq!((now.uid_next, now.mod_seq, now.hidden), (11, Some(60), 1));
+        let (_, d) = c.listing("INBOX", Some((mark, 3)), false).await.unwrap();
+        assert!(matches!(d, Listing::All(_)));
+        let (_, e) = c.listing("INBOX", Some((plain, 2)), true).await.unwrap();
+        assert!(
+            matches!(&e, Listing::Changes(l) if l.len() == 1 && l[0].uid == 10),
+            "{e:?}"
+        );
+        let (_, f) = c.listing("INBOX", Some((plain, 2)), false).await.unwrap();
+        assert!(matches!(f, Listing::All(_)));
+        assert_eq!(asked.lock().unwrap().len(), 10);
     }
 }

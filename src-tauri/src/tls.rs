@@ -92,3 +92,21 @@ pub async fn wrap(host: &str, stream: TcpStream) -> Result<TlsStream<TcpStream>>
         .map_err(|_| Fail::timeout(host))?
         .map_err(|e| Fail::network(host, &e))
 }
+
+/// For servers that misbehave on cue, which GreenMail cannot do.
+#[cfg(test)]
+pub async fn test_listener() -> (tokio::net::TcpListener, tokio_rustls::TlsAcceptor) {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivateKeyDer};
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = cert.cert.der().to_vec();
+    TEST_ROOTS.lock().unwrap().push(der.clone());
+    let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.into()], key)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    (listener, Arc::new(config).into())
+}

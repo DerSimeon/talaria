@@ -4,16 +4,18 @@ export type Kind = "auth" | "offline" | "tls" | "uncertain" | "other";
 export type Fail = { kind: Kind; message: string };
 export type Server = { host: string; port: number; tls: "implicit" | "starttls"; user: string };
 export type Settings = { name: string; from_name: string; email: string; incoming: Server; outgoing: Server };
-export type Status = { syncing: boolean; fail: Fail | null };
-export type Account = Settings & { id: number; status: Status };
+export type Status = { syncing: boolean; synced: boolean; fail: Fail | null };
+export type Account = Settings & { id: number; status: Status; color: number; refresh_secs: number };
 export type Refused = { incoming: Fail | null; outgoing: Fail | null };
 export type Found = { incoming: Server; outgoing: Server; needs_oauth: boolean };
 export type Box = { key: string; name: string; role: string | null; count: number };
-export type List = { ids: number[]; dates: number[] };
+export type List = { ids: number[]; dates: number[]; threads: number[] };
 export type Person = { name: string; addr: string };
 export type Line = {
-  id: number; from: Person; to: string; subject: string; snippet: string; date: number;
+  id: number; account: number; from: Person; to: string; subject: string; snippet: string; date: number;
   seen: boolean; flagged: boolean; answered: boolean; files: boolean;
+  /** Messages in the conversation this line stands for. */
+  count: number;
 };
 export type Opened = {
   subject: string; from: Person; to: Person[]; cc: Person[]; date: number; text: string | null;
@@ -32,15 +34,23 @@ export type CoreEvent =
   | { type: "status"; account: number; status: Status }
   | { type: "outbox" };
 
+/** Account 0 stands for all accounts. */
 export const api = {
   accounts: () => invoke<Account[]>("accounts"),
   boxes: (account: number) => invoke<Box[]>("boxes", { account }),
   list: (account: number, key: string) => invoke<List>("list", { account, key }),
-  rows: (ids: number[]) => invoke<Line[]>("rows", { ids }),
+  /** Pairs of account and unread messages in its inbox. */
+  unread: () => invoke<[number, number][]>("unread"),
+  search: (account: number, key: string, text: string) => invoke<List>("search", { account, key, text }),
+  thread: (id: number) => invoke<Line[]>("thread", { id }),
+  /** With whole, each line stands for the conversation of its message. */
+  rows: (ids: number[], whole: boolean) => invoke<Line[]>("rows", { ids, whole }),
   open: (id: number) => invoke<Opened>("open_message", { id }),
   origin: (id: number) => invoke<Origin>("origin", { id }),
-  act: (ids: number[], action: Action) => invoke<void>("act", { ids, action }),
+  act: (ids: number[], action: Action, whole: boolean) => invoke<void>("act", { ids, action, whole }),
   refresh: (account: number) => invoke<void>("refresh", { account }),
+  reconnect: () => invoke<void>("reconnect"),
+  setInterval: (account: number, secs: number) => invoke<void>("set_interval", { account, secs }),
   allowImages: (sender: string) => invoke<void>("allow_images", { sender }),
   detect: (email: string) => invoke<Found | null>("detect_settings", { email }),
   addAccount: (settings: Settings, password: string) => invoke<number>("add_account", { settings, password }),

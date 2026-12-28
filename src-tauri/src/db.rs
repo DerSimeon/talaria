@@ -5,7 +5,11 @@ use rusqlite::Connection;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Applied in order; `user_version` records how many have run. Never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("accounts.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("accounts.sql"),
+    include_str!("threads.sql"),
+];
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -15,6 +19,13 @@ pub fn open(path: &Path) -> Result<Connection> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
     )?;
     migrate(&mut conn, MIGRATIONS)?;
+    Ok(conn)
+}
+
+/// A second connection that can only read, so that the interface never waits for a sync to write.
+pub fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
     Ok(conn)
 }
 

@@ -195,12 +195,8 @@ pub fn addresses(line: &str) -> Result<Vec<(String, Address)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio_rustls::rustls::{
-        ServerConfig, crypto::aws_lc_rs::default_provider, pki_types::PrivateKeyDer,
-    };
 
     #[test]
     fn recipients_are_read_strictly() {
@@ -230,22 +226,11 @@ mod tests {
 
     /// A real TLS server that misbehaves on cue, which GreenMail cannot do.
     async fn fake(script: Script) -> Server {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().to_vec();
-        tls::TEST_ROOTS.lock().unwrap().push(der.clone());
-        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![der.into()], key)
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (listener, acceptor) = tls::test_listener().await;
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             drop(listener.accept().await); // the probe
             let (tcp, _) = listener.accept().await.unwrap();
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
             let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
             s.write_all(b"220 fake\r\n").await.unwrap();
             let (mut line, mut rcpts) = (String::new(), 0);
