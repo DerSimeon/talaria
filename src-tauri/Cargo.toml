@@ -1,0 +1,34 @@
+[package]
+name = "talaria"
+version = "0.1.0"
+description = "Desktop email client"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+zeroize = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+keyring-core = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Fast rebuilds: line numbers in backtraces for our code, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Unwinding stays on (no panic = "abort"): a panic while parsing hostile mail must not end the app.
+[profile.release]
+lto = "thin"
+strip = true

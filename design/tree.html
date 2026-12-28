@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talaria Tree</title>
+<meta name="claude:search" content="Interactive mockup of a desktop email client for Windows with three panes in neutral greys and one blue accent. Accounts sit under each folder in the sidebar, and every row in the combined inbox shows a coloured account marker. Try keyboard shortcuts, search, archive, the composer and undo send. Sample mail only.">
+<link rel="stylesheet" href="base.css">
+<style>
+:root{--bg:light-dark(#fff,#1f2023);--ink:light-dark(#1c1d20,#ecedf0);--dim:light-dark(#5f636b,#a5a9b2);--line:light-dark(#e4e5e8,#34363b);--soft:light-dark(#f3f4f6,#292b2f);--hover:light-dark(#0000000a,#ffffff12);--sheet:light-dark(#fff,#26282c);--frame:light-dark(#f3f4f6,#18191b);--pick:light-dark(#e3ecfb,#2a3a55);--pop:light-dark(#26282c,#f1f2f4);--popink:light-dark(#fff,#1c1d20);--runbar:light-dark(#7fb0ff,#2461c4);--warn:light-dark(#fdf0d5,#463815);--warnink:light-dark(#4a3300,#fbe6b4);--bad:light-dark(#b3261e,#ffaaa2);--r:6px}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:grid;grid-template:auto minmax(0,1fr)/15.500rem minmax(19rem,25rem) minmax(0,1fr);grid-template-areas:"side ban ban" "side list read"}
+body[data-pane=bottom]{grid-template:auto minmax(0,1fr) minmax(0,1.2fr)/15.500rem minmax(0,1fr);grid-template-areas:"side ban" "side list" "side read"}
+#side{grid-area:side;background:var(--frame);border-right:1px solid var(--line);padding:.8rem .6rem;display:flex;flex-direction:column;gap:.9rem;overflow-y:auto}
+#side .top{display:flex;align-items:center;justify-content:space-between;padding-left:.6rem}#side h1{font-size:1.070rem;font-weight:650}
+#side .tb{justify-content:center;width:100%}
+nav button{display:flex;align-items:center;gap:.65rem;width:100%;min-height:2.150rem;padding:.2rem .6rem;border:0;border-radius:var(--r);background:none;text-align:left}nav button:hover{background:var(--hover)}nav button[aria-current]{background:var(--pick);font-weight:600}nav .n{margin-left:auto;color:var(--dim);font-variant-numeric:tabular-nums;font-size:.93rem}nav .i{color:var(--dim);width:1.150rem;height:1.150rem}nav [aria-current] .i{color:var(--accent)}
+.fold{position:relative}.fold>.ib{position:absolute;right:0;top:0;height:2.150rem;width:2rem;display:none}.kids button{padding-left:2.500rem}.kids b{font-weight:600;color:var(--accent);margin-left:auto}
+#side .n.new{color:var(--accent);font-weight:650}.foot{margin-top:auto;display:flex;color:var(--dim)}
+#banner{grid-area:ban}
+#mid{grid-area:list;display:flex;flex-direction:column;border-right:1px solid var(--line);position:relative}body[data-pane=bottom] #mid{border-right:0;border-bottom:1px solid var(--line)}
+.find{display:flex;align-items:center;gap:.5rem;margin:.7rem .7rem .3rem;padding:0 .7rem;border:1px solid var(--line);border-radius:var(--r);color:var(--dim)}.find:focus-within{outline:2px solid var(--accent);outline-offset:-1px}.find input{flex:1;height:2.200rem;border:0;background:none;outline:0;color:var(--ink)}
+#list{flex:1;overflow-y:auto;padding:0 .4rem 5rem}
+.day h2{position:sticky;top:0;z-index:2;background:var(--bg);padding:.7rem .7rem .3rem 1.100rem;font-size:.93rem;font-weight:600;color:var(--dim)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.05rem .6rem;padding:var(--pad) .7rem var(--pad) 1.100rem;border-radius:var(--r)}.row:hover{background:var(--hover)}
+.row :is(.who,.sub,.snip){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row time{justify-self:end;color:var(--dim);font-size:.93rem;font-variant-numeric:tabular-nums}.row .snip{color:var(--dim)}.row .end{display:flex;align-items:center;gap:.5rem;color:var(--dim);justify-self:end}.row .end .i{width:1rem;height:1rem}
+body[data-density=compact] .row .snip{display:none}
+.unread .who,.unread .sub{font-weight:650}.unread::before{content:"";position:absolute;left:.4rem;top:calc(var(--pad) + .52rem);width:.42rem;height:.42rem;border-radius:50%;background:var(--accent)}
+.row.cur,.row.sel{background:var(--pick)}
+.row .tick{position:absolute;right:.7rem;bottom:var(--pad);background:var(--bg)}.row:hover .end,body[data-sel=true] .row .end{visibility:hidden}.row .quick{position:absolute;right:2.300rem;bottom:.2rem;background:var(--sheet);border-radius:var(--r);box-shadow:0 0 0 1px var(--line)}
+#bulk{position:absolute;left:.7rem;right:.7rem;bottom:.7rem}
+#reader{grid-area:read;overflow-y:auto}.page .tools{position:sticky;top:0;z-index:1;background:var(--bg);padding:.55rem 1.200rem;border-bottom:1px solid var(--line)}.backb{display:none}
+.in{padding:0 clamp(1rem,2.600vw,2.200rem) 5rem;max-width:58rem}.in h2{font-size:1.550rem;line-height:1.250;font-weight:650;letter-spacing:-.01em;margin:1.400rem 0 1.500rem;text-wrap:balance}
+#composer{right:1.200rem;bottom:0;width:min(38rem,calc(100vw - 24px));height:min(37rem,calc(100vh - 3rem));border-radius:10px 10px 0 0;border:1px solid var(--line)}
+@media(max-width:1000px){body,body[data-pane=bottom]{grid-template:auto minmax(0,1fr)/13.500rem minmax(0,1fr);grid-template-areas:"side ban" "side list"}#reader{grid-area:list;display:none;background:var(--bg);z-index:3}body[data-open=true] #reader{display:block}.backb{display:inline-grid}}
+@media(max-width:560px){body,body[data-pane=bottom]{grid-template:auto auto minmax(0,1fr)/minmax(0,1fr);grid-template-areas:"side" "ban" "list"}#side{border:0;gap:.3rem;padding:.4rem}#side nav{display:flex;overflow-x:auto}#side nav>*{flex:none}nav button{width:auto}.kids{display:flex}.kids button{padding-left:.6rem}.foot{display:none}#composer{right:0;width:100%;height:100%}}
+</style>
+</head>
+<body>
+<header id="side"></header>
+<div id="banner" role="status" hidden></div>
+<section id="mid" aria-label="Messages"><label class="find"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l5 5"/></svg><input id="q" type="search" placeholder="Search mail" aria-label="Search mail" autocomplete="off"></label><div id="list"></div><div id="bulk" role="toolbar" aria-label="Selected messages" hidden></div></section>
+<main id="reader" aria-label="Open message"></main>
+<section id="composer" aria-label="Write a message" hidden></section><div id="toasts" role="status"></div><dialog id="dialog" aria-label="Panel"></dialog>
+<script src="core.js"></script>
+<script>
+{
+  const n = (box, a) => { const c = count(box, a); return c ? `<span class="n${box === 'inbox' ? ' new' : ''}">${c}</span>` : ''; };
+  const here = (b, a) => !S.q && S.box === b && S.acc === a ? ' aria-current="true"' : '';
+  const folder = ([id, name]) => `<div class="fold"><button type="button" data-do="pick:${id}/all"${here(id, 'all')}>${icon(BICON[id])}${name}${n(id, 'all')}</button>${id === 'inbox' || S.box === id ? `<div class="kids">${ACC.map(a => `<button type="button" data-do="pick:${id}/${a.id}"${here(id, a.id)}>${dot(a.id)}${a.name}${S.state === 'signin' && a.id === 'work' && id === 'inbox' ? '<b>Sign in</b>' : n(id, a.id)}</button>`).join('')}</div>` : ''}</div>`;
+  start({
+    panes: true, faces: true, accents: [['Blue', '#2461c4', '#8db8ff', '#fff', '#0b1c38'], ['Teal', '#0b7265', '#6fd6c5', '#fff', '#04241f'], ['Rust', '#b24a0c', '#ffb07a', '#fff', '#331300'], ['Graphite', '#3c4049', '#d5d8df', '#fff', '#1c1d20']],
+    side: () => `<div class="top"><h1>Talaria</h1><span>${btn('settings', 'gear', 'Appearance')}</span></div><button type="button" class="tb main" data-do="compose">${icon('pen')}New message</button><nav aria-label="Folders and accounts">${BOXES.map(folder).join('')}</nav><div class="foot">${btn('help', 'keys', 'Keyboard shortcuts')}</div>`,
+    list: g => g.map(x => `<section class="day"><h2>${dayName(x.d)}</h2>${x.items.map(UI.row).join('')}</section>`).join(''),
+    row: m => `<div class="${rowCls(m)}" data-id="${m.id}">${hit(m)}<span class="who">${esc(m.from)}</span><time>${m.t}</time><span class="sub">${esc(m.subj)}</span><span class="end">${m.att.length ? icon('clip') : ''}</span><span class="snip">${esc(snip(m))}</span><span class="end">${tag(m)}</span>${quick(m)}${tick(m)}</div>`,
+    reader: m => `<div class="page">${tools(m)}<div class="in"><h2>${esc(m.subj)}</h2>${thread(m)}</div></div>`
+  });
+}
+</script>
+</body>
+</html>

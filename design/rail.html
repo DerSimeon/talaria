@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talaria Rail</title>
+<meta name="claude:search" content="Interactive mockup of a desktop email client with an account rail on the far left. Picking an account shows only its folders and gives the window that account's colour; white panels hold the list and the open message. Try Ctrl 1 to 4, search, archive, the composer and undo send. Sample mail only.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..700&display=swap">
+<link rel="stylesheet" href="base.css">
+<style>
+:root{--tone:light-dark(color-mix(in oklab,var(--accent) 6%,#efeff0),color-mix(in oklab,var(--accent) 5%,#0c0d0e));--bg:light-dark(#fff,#212225);--ink:light-dark(#1d1e20,#ebecee);--dim:light-dark(#5b5f66,#a7abb3);--line:light-dark(#e5e6e8,#35373b);--soft:light-dark(#f3f3f4,#2a2b2e);--hover:light-dark(#0000000c,#ffffff14);--sheet:light-dark(#fff,#27282b);--pick:color-mix(in oklab,var(--accent) 13%,var(--bg));--pop:light-dark(#27282b,#f1f2f3);--popink:light-dark(#fff,#1d1e20);--runbar:light-dark(#fff,#1d1e20);--warn:light-dark(#fdf0d5,#463815);--warnink:light-dark(#4a3300,#fbe6b4);--bad:light-dark(#b3261e,#ffaaa2);--r:8px}
+body{font-family:Onest,"Segoe UI",sans-serif;font-size:.97rem;background:var(--tone);display:grid;grid-template:auto minmax(0,1fr)/4.500rem 12.500rem minmax(19rem,25rem) minmax(0,1fr);grid-template-areas:"rail fold ban ban" "rail fold list read";gap:0 .5rem;padding:.5rem .5rem .5rem 0}
+#side{display:contents}
+.rail{grid-area:rail;display:flex;flex-direction:column;align-items:center;gap:.45rem;padding-top:.3rem;overflow-y:auto}
+.rail .ac{position:relative;display:grid;justify-items:center;gap:.2rem;width:4.300rem;padding:.35rem 0;border:0;border-radius:var(--r);background:none;font-size:.87rem;color:var(--dim)}.rail .ac>span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail .badge{display:grid;place-items:center;width:2.700rem;height:2.700rem;border-radius:14px;font-weight:650;font-size:1.100rem;background:var(--me);color:light-dark(#fff,#15161a);opacity:.999}
+.rail .ac:hover .badge{filter:brightness(1.1)}.rail .ac[aria-current]{color:var(--ink);font-weight:650}.rail .ac[aria-current] .badge{box-shadow:0 0 0 2px var(--tone),0 0 0 4px var(--me)}
+.rail sup{position:absolute;top:.05rem;right:.35rem;min-width:1.350rem;height:1.350rem;padding:0 .3rem;border-radius:9px;background:var(--ink);color:var(--bg);box-shadow:0 0 0 2px var(--tone);font-size:.87rem;line-height:1.350rem;font-weight:650;text-align:center;font-variant-numeric:tabular-nums}
+.rail .ib{color:var(--dim)}.rail .ib:nth-last-child(2){margin-top:auto}
+.fold{grid-area:fold;display:flex;flex-direction:column;gap:.1rem;padding:.4rem 0;overflow-y:auto}.fold h1{font-size:1.200rem;font-weight:650;line-height:1.250;padding:0 .6rem}.fold p{padding:.1rem .6rem .9rem;color:var(--dim);font-size:.9rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fold .tb{justify-content:center;margin-bottom:.8rem;min-height:2.500rem}
+.fold button:not(.tb){display:flex;align-items:center;gap:.7rem;min-height:2.250rem;padding:.2rem .6rem;border:0;border-radius:var(--r);background:none;text-align:left}.fold button:not(.tb):hover{background:var(--hover)}.fold button[aria-current]{background:var(--bg)!important;font-weight:600}.fold button[aria-current] .i{color:var(--accent)}.fold .n{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}.fold .i{width:1.150rem;height:1.150rem}
+#banner{grid-area:ban;border-radius:var(--r);margin-bottom:.5rem}
+#mid,#reader{background:var(--bg);border-radius:10px}
+#mid{grid-area:list;display:flex;flex-direction:column;position:relative;overflow:hidden}
+.find{display:flex;align-items:center;gap:.5rem;padding:.2rem .9rem;border-bottom:1px solid var(--line);color:var(--dim)}.find:focus-within{box-shadow:inset 0 0 0 2px var(--accent);border-radius:10px 10px 0 0}.find input{flex:1;height:2.500rem;border:0;background:none;outline:0;color:var(--ink)}
+#list{flex:1;overflow-y:auto;padding:0 .4rem 5rem}.day h2{padding:.9rem .6rem .3rem;font-size:.93rem;font-weight:600;color:var(--dim)}
+.row{display:grid;grid-template-columns:2.300rem minmax(0,1fr) auto;gap:0 .75rem;padding:var(--pad) .6rem;border-radius:var(--r)}.row:hover{background:var(--hover)}
+.row .face{grid-row:1/3;align-self:center;position:relative}.row .face+.tick{position:absolute;left:1.150rem;top:50%;translate:0 -50%;background:var(--bg)}.row:hover .face,body[data-sel=true] .row .face{opacity:.25}
+.row :is(.who,.sub){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row .sub{color:var(--dim)}.row .sub b{font-weight:450;color:var(--ink)}.row time,.row .end{color:var(--dim);font-size:.93rem;font-variant-numeric:tabular-nums}.row .end{display:flex;gap:.45rem;align-items:center;justify-self:end}.row .end .i{width:1rem;height:1rem}.row .tag em{display:none}
+.unread .who,.unread .sub b{font-weight:680}.unread time{color:var(--accent);font-weight:650}
+.row.cur,.row.sel{background:var(--pick)}
+.row .quick{position:absolute;right:.4rem;bottom:.2rem;background:var(--sheet);border-radius:var(--r);box-shadow:0 0 0 1px var(--line)}
+#bulk{position:absolute;left:.6rem;right:.6rem;bottom:.6rem}
+#reader{grid-area:read;overflow-y:auto}.page .tools{position:sticky;top:0;z-index:1;background:var(--bg);padding:.45rem .8rem;border-bottom:1px solid var(--line)}.backb{display:none}
+.in{padding:0 clamp(1rem,2.600vw,2.200rem) 5rem;max-width:56rem}.in h2{font-size:1.600rem;line-height:1.220;font-weight:650;letter-spacing:-.02em;margin:1.400rem 0 1.500rem;text-wrap:balance}
+#composer{right:.5rem;top:.5rem;bottom:.5rem;width:min(42rem,calc(100vw - 16px));border-radius:10px}
+@media(max-width:1000px){body{grid-template:auto auto minmax(0,1fr)/4.500rem minmax(0,1fr);grid-template-areas:"rail fold" "rail ban" "rail list"}.fold{flex-direction:row;align-items:center;overflow-x:auto;padding:0 0 .4rem}.fold :is(h1,p){display:none}.fold button{flex:none}.fold .tb{margin:0 .3rem 0 0;min-height:2.300rem}#reader{grid-area:list;display:none;z-index:3}body[data-open=true] #reader{display:block}.backb{display:inline-grid}}
+</style>
+</head>
+<body>
+<header id="side"></header>
+<div id="banner" role="status" hidden></div>
+<section id="mid" aria-label="Messages"><label class="find"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l5 5"/></svg><input id="q" type="search" placeholder="Search mail" aria-label="Search mail" autocomplete="off"></label><div id="list"></div><div id="bulk" role="toolbar" aria-label="Selected messages" hidden></div></section>
+<main id="reader" aria-label="Open message"></main>
+<section id="composer" aria-label="Write a message" hidden></section><div id="toasts" role="status"></div><dialog id="dialog" aria-label="Panel"></dialog>
+<script src="core.js"></script>
+<script>
+{
+  start({
+    follow: true, faces: true, composerFrom: 'translateX(40px)', accents: [['Graphite', '#43474f', '#d3d6dd', '#fff', '#1d1e20'], ['Blue', '#2461c4', '#8db8ff', '#fff', '#0b1c38'], ['Teal', '#0b7265', '#6fd6c5', '#fff', '#04241f']],
+    side: n => { const a = n.accounts.find(x => x.on); return `<nav class="rail" aria-label="Accounts">${n.accounts.map((x, i) => `<button type="button" class="ac" data-do="acc:${x.id}" title="${x.addr || 'All accounts'} (Ctrl ${i + 1})"${x.on ? ' aria-current="true"' : ''} style="--me:${x.c ? ld(x.c) : 'light-dark(#43474f,#d3d6dd)'}"><span class="badge">${x.ini || icon('inbox')}</span>${x.warn ? '<sup title="Sign in again">!</sup>' : x.n ? `<sup>${x.n}</sup>` : ''}<span>${x.id === 'all' ? 'All' : x.id === 'club' ? 'Rowing' : x.name}</span></button>`).join('')}${btn('help', 'keys', 'Keyboard shortcuts')}${btn('settings', 'gear', 'Appearance')}</nav><nav class="fold" aria-label="Folders"><h1>${a.id === 'all' ? 'All accounts' : a.name}</h1><p title="${a.addr || ''}">${a.addr || `${ACC.length} accounts together`}</p><button type="button" class="tb main" data-do="compose">${icon('pen')}New message</button>${n.boxes.map(x => `<button type="button" data-do="box:${x.id}"${x.on ? ' aria-current="true"' : ''}>${icon(BICON[x.id])}${x.name}${x.n ? `<span class="n">${x.n}</span>` : ''}</button>`).join('')}</nav>`; },
+    list: g => g.map(x => `<section class="day"><h2>${dayName(x.d)}</h2>${x.items.map(UI.row).join('')}</section>`).join(''),
+    row: m => `<div class="${rowCls(m)}" data-id="${m.id}">${hit(m)}${face(m.from)}${tick(m)}<span class="who">${esc(m.from)}</span><time>${m.t}</time><span class="sub"><b>${esc(m.subj)}</b>${esc(snip(m))}</span><span class="end">${m.att.length ? icon('clip') : ''}${tag(m)}</span>${quick(m)}</div>`,
+    reader: m => `<div class="page">${tools(m)}<div class="in"><h2>${esc(m.subj)}</h2>${thread(m)}</div></div>`
+  });
+}
+</script>
+</body>
+</html>
