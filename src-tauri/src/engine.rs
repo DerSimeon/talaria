@@ -11,13 +11,14 @@ use mail_builder::headers::address::Address as Header;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, sleep_until};
-use zeroize::Zeroizing;
 
 use crate::error::{Fail, Kind, Result};
 use crate::imap::{self, Conn, Mark};
+use crate::login::{Keys, Login};
 use crate::message::{self, Origin, View};
-use crate::store::{self, Draft, Role, Server, Settings, StoredFolder};
-use crate::{creds, smtp};
+use crate::oauth::{self, Access};
+use crate::store::{self, Draft, Protocol, Role, Server, Settings, StoredFolder};
+use crate::{creds, pop3, smtp};
 
 /// Larger messages are listed by their headers and downloaded when opened.
 const WHOLE: u32 = 2_000_000;
@@ -78,6 +79,9 @@ struct Live {
     /// download. Sync also takes this lock while it reads flags: otherwise an old listing could undo
     /// a change made a moment later.
     ops: Arc<tokio::sync::Mutex<Option<Conn>>>,
+    /// For accounts that sign in with the browser. The lock keeps two connections from renewing at
+    /// once.
+    access: tokio::sync::Mutex<Option<Access>>,
 }
 
 pub struct Engine {
@@ -89,6 +93,24 @@ pub struct Engine {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn outgoing_key(secret: &str) -> String {
+    format!("{secret}/outgoing")
+}
+
+fn save_keys(secret: &str, keys: &Keys) -> Result<()> {
+    creds::set(secret, &keys.stored)?;
+    match &keys.outgoing {
+        Some(p) => creds::set(&outgoing_key(secret), p)?,
+        None => creds::delete(&outgoing_key(secret))?,
+    }
+    Ok(())
+}
+
+fn forget_keys(secret: &str) -> Result<()> {
+    creds::delete(&outgoing_key(secret))?;
+    Ok(creds::delete(secret)?)
 }
 
 /// Unique, not secret.
@@ -151,27 +173,66 @@ impl Engine {
         (self.emit)(Event::Changed { account });
     }
 
-    fn login(&self, account: i64) -> Result<(Settings, Zeroizing<String>)> {
+    /// What to show the incoming and the outgoing server. `renew` asks for a new token even if the
+    /// one at hand should still be good, because a server just refused it.
+    async fn login(&self, account: i64, renew: bool) -> Result<(Settings, Login, Login)> {
         let a = store::account(&self.db(), account)?;
-        let password = creds::get(&a.secret)?.ok_or_else(|| {
-            Fail::new(
-                Kind::Auth,
-                "The password for this account is not on this PC. Enter it again.",
-            )
-        })?;
-        Ok((a.settings, password))
+        let missing = |what| Fail::new(Kind::Auth, what);
+        let stored = creds::get(&a.secret)?;
+        let Some(id) = &a.settings.provider else {
+            let keys = Keys {
+                stored: stored.ok_or_else(|| {
+                    missing("The password for this account is not on this PC. Enter it again.")
+                })?,
+                outgoing: creds::get(&outgoing_key(&a.secret))?,
+                access: None,
+            };
+            let (i, o) = keys.logins();
+            return Ok((a.settings, i, o));
+        };
+        let live = self.live(account);
+        let mut slot = live.access.lock().await;
+        if renew || !slot.as_ref().is_some_and(Access::fresh) {
+            *slot = None;
+            // Read under the lock: whoever held it may have stored a newer one.
+            let stored = creds::get(&a.secret)?.ok_or_else(|| {
+                missing("The sign-in for this account is not on this PC. Sign in again.")
+            })?;
+            let new = oauth::renew(oauth::provider(id)?, &stored).await?;
+            if let Some(refresh) = new.refresh.filter(|r| **r != *stored) {
+                creds::set(&a.secret, &refresh)?;
+                if store::account(&self.db(), account).is_err() {
+                    creds::delete(&a.secret)?; // removed in the meantime
+                }
+            }
+            *slot = Some(new.access);
+        }
+        let token = Login::Token(slot.as_ref().expect("just filled").token.clone());
+        Ok((a.settings, token.clone(), token))
+    }
+
+    fn is_pop(&self, account: i64) -> Result<bool> {
+        Ok(store::account(&self.db(), account)?.settings.protocol == Protocol::Pop3)
     }
 
     // ---- accounts
 
     /// Signs in to both servers. Nothing is saved unless both accept.
-    pub async fn check(s: &Settings, password: &str) -> std::result::Result<(), Refused> {
+    pub async fn check(s: &Settings, keys: &Keys) -> std::result::Result<(), Refused> {
+        let (login_in, login_out) = keys.logins();
         let incoming = async {
-            imap::connect(&s.incoming, password).await?.logout().await;
+            match s.protocol {
+                Protocol::Imap => imap::connect(&s.incoming, &login_in).await?.logout().await,
+                Protocol::Pop3 => {
+                    let mut conn = pop3::connect(&s.incoming, &login_in).await?;
+                    conn.names().await?;
+                    conn.quit().await?;
+                }
+            }
             Ok::<_, Fail>(())
         };
         let outgoing = async {
-            let mut conn = smtp::connect(&s.outgoing, password).await?;
+            let mut conn = smtp::connect(&s.outgoing, &login_out).await?;
             let _ = conn.quit().await;
             Ok::<_, Fail>(())
         };
@@ -187,7 +248,7 @@ impl Engine {
     pub async fn add_account(
         self: &Arc<Self>,
         s: Settings,
-        password: &str,
+        keys: Keys,
     ) -> std::result::Result<i64, Refused> {
         let known = store::accounts(&self.db()).unwrap_or_default();
         let same = |a: &store::Account| {
@@ -204,32 +265,45 @@ impl Engine {
                 outgoing: None,
             });
         }
-        Self::check(&s, password).await?;
+        Self::check(&s, &keys).await?;
         let refused = |f: Fail| Refused {
             incoming: Some(f),
             outgoing: None,
         };
         let secret = format!("account/{}", random());
-        creds::set(&secret, password).map_err(|e| refused(e.into()))?;
-        let id = store::add_account(&self.db(), &s, &secret).map_err(|e| {
-            let _ = creds::delete(&secret);
+        let saved =
+            save_keys(&secret, &keys).and_then(|()| store::add_account(&self.db(), &s, &secret));
+        let id = saved.map_err(|e| {
+            let _ = forget_keys(&secret);
             refused(e)
         })?;
+        *self.live(id).access.lock().await = keys.access;
         Ok(id)
     }
 
-    pub async fn change_password(
+    /// Takes a new password or browser sign-in for an account that is already here.
+    pub async fn change_keys(
         &self,
         account: i64,
-        password: &str,
+        mut keys: Keys,
     ) -> std::result::Result<(), Refused> {
         let refused = |f: Fail| Refused {
             incoming: Some(f),
             outgoing: None,
         };
         let a = store::account(&self.db(), account).map_err(refused)?;
-        Self::check(&a.settings, password).await?;
-        creds::set(&a.secret, password).map_err(|e| refused(e.into()))?;
+        // Two passwords: the new one is for incoming mail, and for both if the old outgoing one is
+        // refused as well.
+        keys.outgoing = creds::get(&outgoing_key(&a.secret)).map_err(|e| refused(e.into()))?;
+        match Self::check(&a.settings, &keys).await {
+            Err(r) if r.incoming.is_none() && keys.outgoing.is_some() => {
+                keys.outgoing = None;
+                Self::check(&a.settings, &keys).await?;
+            }
+            r => r?,
+        }
+        save_keys(&a.secret, &keys).map_err(refused)?;
+        *self.live(account).access.lock().await = keys.access;
         *self.live(account).ops.lock().await = None;
         self.kick(account);
         Ok(())
@@ -244,9 +318,18 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_leave_on_server(&self, account: i64, on: bool) -> Result<()> {
+        self.db().execute(
+            "UPDATE accounts SET leave_on_server = ?2 WHERE id = ?1",
+            params![account, on],
+        )?;
+        self.kick(account);
+        Ok(())
+    }
+
     pub fn remove_account(&self, account: i64) -> Result<()> {
         let a = store::account(&self.db(), account)?;
-        creds::delete(&a.secret)?;
+        forget_keys(&a.secret)?;
         if let Some(w) = lock(&self.live(account).watcher).take() {
             w.abort();
         }
@@ -359,6 +442,10 @@ impl Engine {
     }
 
     async fn sync(&self, account: i64, live: &Live, slot: &mut Option<Conn>) -> Result<()> {
+        if self.is_pop(account)? {
+            self.sync_pop(account).await?;
+            return self.file_sent(account).await;
+        }
         let conn = self.ready(account, slot).await?;
         let found = conn.folders().await?;
         let folders = store::save_folders(&mut self.db(), account, &found)?;
@@ -367,6 +454,48 @@ impl Engine {
             self.sync_folder(account, live, conn, f, false).await?;
         }
         self.file_sent(account).await
+    }
+
+    /// Downloads what was never downloaded before. On the server a message is deleted only after it
+    /// is safely stored here.
+    async fn sync_pop(&self, account: i64) -> Result<()> {
+        let mut renew = false;
+        let (mut conn, leave) = loop {
+            let (s, login, _) = self.login(account, renew).await?;
+            match pop3::connect(&s.incoming, &login).await {
+                Err(f) if f.kind == Kind::Auth && login.is_token() && !renew => renew = true,
+                r => break (r?, s.leave_on_server),
+            }
+        };
+        let names = conn.names().await?;
+        let sizes = conn.sizes().await?;
+        let mut seen = store::pop_seen(&self.db(), account)?;
+        let mut uses: HashMap<&str, u32> = HashMap::new();
+        for (_, name) in &names {
+            *uses.entry(name).or_default() += 1;
+        }
+        // Newest first, as with IMAP.
+        for (done, (n, name)) in names.iter().rev().enumerate() {
+            // ponytail: skipped without a word, but also never deleted. No provider takes mail this large.
+            if sizes.get(n).is_some_and(|s| *s > pop3::LARGEST) {
+                continue;
+            }
+            if !seen.contains(name) {
+                let raw = conn.download(*n).await?;
+                let mail = imap::Fetched::new(0, imap::Flags::default(), store::now(), raw);
+                store::keep_popped(&mut self.db(), account, name, mail)?;
+                seen.insert(name.clone());
+                if done % 20 == 0 {
+                    self.changed(account);
+                }
+            }
+            // A server that gives two messages one name: only one of them is here for certain.
+            if !leave && uses[name.as_str()] == 1 {
+                conn.delete(*n).await?;
+            }
+        }
+        self.changed(account);
+        conn.quit().await
     }
 
     async fn sync_folder(
@@ -507,8 +636,14 @@ impl Engine {
             *slot = Some(conn);
         }
         if slot.is_none() {
-            let (s, password) = self.login(account)?;
-            *slot = Some(imap::connect(&s.incoming, &password).await?);
+            let mut renew = false;
+            *slot = loop {
+                let (s, login, _) = self.login(account, renew).await?;
+                match imap::connect(&s.incoming, &login).await {
+                    Err(f) if f.kind == Kind::Auth && login.is_token() && !renew => renew = true,
+                    r => break Some(r?),
+                }
+            };
         }
         Ok(slot.as_mut().expect("just filled"))
     }
@@ -569,6 +704,13 @@ impl Engine {
         let places = store::places(&self.db(), &all)?;
         let mut problem = None;
         for p in places {
+            if self.is_pop(p.account)? {
+                match self.act_local(&p, action) {
+                    Ok(()) => self.changed(p.account),
+                    Err(f) => drop(problem.get_or_insert(f)),
+                }
+                continue;
+            }
             let mut slot = self.live(p.account).ops.clone().lock_owned().await;
             let target = match self.act_in(&p, action, &mut slot).await {
                 Ok(target) => target,
@@ -590,6 +732,21 @@ impl Engine {
             }
         }
         problem.map_or(Ok(()), Err)
+    }
+
+    /// POP3 knows no folders and no flags, so they live here only.
+    fn act_local(&self, p: &store::Place, action: Action) -> Result<()> {
+        let db = &mut self.db();
+        match action {
+            Action::Read => store::set_flag(db, &p.ids, "seen", true),
+            Action::Unread => store::set_flag(db, &p.ids, "seen", false),
+            Action::Star => store::set_flag(db, &p.ids, "flagged", true),
+            Action::Unstar => store::set_flag(db, &p.ids, "flagged", false),
+            Action::Archive => store::move_local(db, p.account, &p.ids, Role::Archive),
+            Action::Trash => store::move_local(db, p.account, &p.ids, Role::Trash),
+            Action::Inbox => store::move_local(db, p.account, &p.ids, Role::Inbox),
+            Action::Erase => store::remove(db, &p.ids),
+        }
     }
 
     async fn pull(&self, account: i64, f: &StoredFolder, slot: &mut Option<Conn>) -> Result<()> {
@@ -646,6 +803,9 @@ impl Engine {
         }
         let gone = || Fail::other("This message is no longer in the folder.");
         let p = store::places(&self.db(), &[id])?.pop().ok_or_else(gone)?;
+        if self.is_pop(p.account)? {
+            return Err(gone()); // always stored whole
+        }
         let live = self.live(p.account);
         let mut slot = live.ops.lock().await;
         let got = async {
@@ -749,7 +909,10 @@ impl Engine {
     }
 
     async fn transmit(self: &Arc<Self>, id: i64, draft: &Draft, raw: &[u8]) -> Result<()> {
-        let (s, password) = self.login(draft.account)?;
+        let (s, mut login) = {
+            let (s, _, out) = self.login(draft.account, false).await?;
+            (s, out)
+        };
         let from = smtp::address(&s.email)?;
         let mut to = Vec::new();
         for line in [&draft.to, &draft.cc, &draft.bcc] {
@@ -762,7 +925,13 @@ impl Engine {
         if to.is_empty() {
             return Err(Fail::other("Add at least one recipient."));
         }
-        let mut conn = smtp::connect(&s.outgoing, &password).await?;
+        let mut conn = match smtp::connect(&s.outgoing, &login).await {
+            Err(f) if f.kind == Kind::Auth && login.is_token() => {
+                login = self.login(draft.account, true).await?.2;
+                smtp::connect(&s.outgoing, &login).await?
+            }
+            r => r?,
+        };
         let sent = smtp::deliver(&mut conn, &s.outgoing.host, &from, &to, raw, || {
             store::set_outbox(&self.db(), id, "data", "")
         })
@@ -795,11 +964,13 @@ impl Engine {
         let Some(p) = store::places(&self.db(), &[id])?.pop() else {
             return Ok(());
         };
-        let live = self.live(p.account);
-        let mut slot = live.ops.lock().await;
-        let conn = self.ready(p.account, &mut slot).await?;
-        conn.open(&p.folder.path).await?;
-        conn.store(&p.uids, "\\Answered", true).await?;
+        if !self.is_pop(p.account)? {
+            let live = self.live(p.account);
+            let mut slot = live.ops.lock().await;
+            let conn = self.ready(p.account, &mut slot).await?;
+            conn.open(&p.folder.path).await?;
+            conn.store(&p.uids, "\\Answered", true).await?;
+        }
         store::set_flag(&mut self.db(), &p.ids, "answered", true)?;
         self.changed(p.account);
         Ok(())
@@ -818,6 +989,19 @@ impl Engine {
             rows.collect::<rusqlite::Result<_>>()?
         };
         if waiting.is_empty() {
+            return Ok(());
+        }
+        if self.is_pop(account)? {
+            for (id, _, draft, raw) in waiting {
+                let draft: Draft = serde_json::from_str(&draft).unwrap_or_default();
+                let seen = imap::Flags {
+                    seen: true,
+                    ..imap::Flags::default()
+                };
+                let copy = imap::Fetched::new(0, seen, store::now(), with_bcc(&draft, &raw));
+                store::keep_sent(&mut self.db(), account, id, copy)?;
+            }
+            self.changed(account);
             return Ok(());
         }
         let saved_by_server =

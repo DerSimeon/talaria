@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Fail, Kind, Result};
+use crate::login::{Login, xoauth2};
 use crate::message::{Summary, summarize};
 use crate::store::{Role, Server, Tls};
 use crate::tls;
@@ -143,7 +144,17 @@ where
     }
 }
 
-pub async fn connect(server: &Server, password: &str) -> Result<Conn> {
+/// Sends the token once. A second challenge carries the reason for a refusal and wants an empty line.
+struct Token(Option<String>);
+
+impl async_imap::Authenticator for Token {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+pub async fn connect(server: &Server, login: &Login) -> Result<Conn> {
     let host = server.host.as_str();
     let tcp = tls::tcp(host, server.port).await?;
     let client = match server.tls {
@@ -168,11 +179,20 @@ pub async fn connect(server: &Server, password: &str) -> Result<Conn> {
             Client::new(tls::wrap(host, plain.into_inner()).await?)
         }
     };
-    let mut session = match timeout(WAIT, client.login(&server.user, password)).await {
+    let signing_in = async {
+        match login {
+            Login::Password(p) => client.login(&server.user, p.as_str()).await,
+            Login::Token(t) => {
+                let token = Token(Some(xoauth2(&server.user, t)));
+                client.authenticate("XOAUTH2", token).await
+            }
+        }
+    };
+    let mut session = match timeout(WAIT, signing_in).await {
         Err(_) => return Err(Fail::timeout(host)),
         Ok(Ok(session)) => session,
         Ok(Err((Error::No(text) | Error::Bad(text), _))) => {
-            return Err(refused(host, words(&text), password));
+            return Err(login.refused(host, words(&text)));
         }
         Ok(Err((e, _))) => return Err(fail(host, e)),
     };
@@ -185,20 +205,6 @@ pub async fn connect(server: &Server, password: &str) -> Result<Conn> {
         session,
         host: host.to_owned(),
     })
-}
-
-/// Servers often explain what to do ("application-specific password required"), so their words are
-/// kept, unless they echo the password.
-pub fn refused(host: &str, text: &str, password: &str) -> Fail {
-    let said = if text.trim().is_empty() || (!password.is_empty() && text.contains(password)) {
-        String::new()
-    } else {
-        format!(" It said: {}", text.trim())
-    };
-    Fail::new(
-        Kind::Auth,
-        format!("{host} refused the user name or password.{said}"),
-    )
 }
 
 /// A set such as 1:3,7 keeps the command short for large selections.
@@ -618,22 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn an_echoed_password_is_not_repeated() {
+    fn refusals_are_shown_in_the_servers_words() {
         assert_eq!(
             words("code: None, info: Some(\"LOGIN failed.\")"),
             "LOGIN failed."
         );
         assert_eq!(words("code: None, info: None"), "");
-        assert!(
-            !refused("h", "LOGIN a hunter2 failed", "hunter2")
-                .message
-                .contains("hunter2")
-        );
-        assert!(
-            refused("h", "app password required", "x")
-                .message
-                .contains("app password")
-        );
     }
 
     /// Answers EXAMINE and FETCH from a script and records what was asked.
@@ -676,7 +672,12 @@ mod tests {
             tls: Tls::Implicit,
             user: "u".into(),
         };
-        (connect(&server, "pw").await.unwrap(), asked)
+        (
+            connect(&server, &Login::Password("pw".to_owned().into()))
+                .await
+                .unwrap(),
+            asked,
+        )
     }
 
     #[tokio::test]

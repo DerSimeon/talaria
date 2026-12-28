@@ -48,6 +48,10 @@ show only the dot; the name is in the open message and is read out by screen rea
 message is unfolded; the others are single lines around it. A new reply is added without moving what is
 being read. Search lists single messages and opens the one that was found, inside its conversation.
 
+**Signing in.** Setup asks for a password, or sends you to the browser when the provider wants that. An
+expired sign-in never opens a browser by itself: the bar above the mail offers it. An imported profile
+first says who signed it, then lists its accounts; passwords appear as dots only.
+
 **States.** Loading shows row outlines. Empty says why and offers one action. Offline, expired sign-in
 and connection errors appear as one bar above the mail, naming the account and the fix; the other
 accounts keep working.

@@ -7,22 +7,33 @@ mod detect;
 mod engine;
 mod error;
 mod imap;
+mod login;
 mod message;
+mod oauth;
+mod pop3;
+mod profile;
 mod smtp;
 mod store;
 mod tls;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine::{Action, Engine, Refused, Status};
 use error::{Fail, Result};
+use login::Keys;
+use oauth::Tokens;
+use profile::{Preview, Profile};
 use serde::Serialize;
 use store::{Box as MailBox, Draft, Line, List, Settings, Waiting};
 use tauri::http::{Request, Response};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+use zeroize::Zeroizing;
 
 type Core<'a> = State<'a, Arc<Engine>>;
 
@@ -139,9 +150,8 @@ async fn add_account(
     settings: Settings,
     password: String,
 ) -> std::result::Result<i64, Refused> {
-    let id = core
-        .add_account(settings, &zeroize::Zeroizing::new(password))
-        .await?;
+    let keys = Keys::password(&Zeroizing::new(password));
+    let id = core.add_account(settings, keys).await?;
     core.watch(id);
     Ok(id)
 }
@@ -152,8 +162,221 @@ async fn change_password(
     account: i64,
     password: String,
 ) -> std::result::Result<(), Refused> {
-    core.change_password(account, &zeroize::Zeroizing::new(password))
+    let keys = Keys::password(&Zeroizing::new(password));
+    core.change_keys(account, keys).await
+}
+
+// ---- sign-in with the browser
+
+/// Dropping the sender ends the sign-in that is waiting for the browser.
+#[derive(Default)]
+struct SignIn(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[tauri::command(async)]
+fn providers() -> Vec<oauth::Offer> {
+    oauth::offers()
+}
+
+/// Sends the user to the browser and waits for the result. Only one sign-in runs at a time.
+async fn browser(app: &AppHandle, settings: &Settings) -> std::result::Result<Keys, Refused> {
+    let run = async {
+        let provider = oauth::provider(settings.provider.as_deref().unwrap_or_default())?;
+        let (tx, cancelled) = tokio::sync::oneshot::channel();
+        *held(&app.state::<SignIn>().0) = Some(tx);
+        let open = |url: &str| drop(app.opener().open_url(url, None::<&str>));
+        let done = tokio::select! {
+            r = oauth::sign_in(provider, &settings.email, open) => r,
+            _ = cancelled => Err(Fail::other("The sign-in was cancelled.")),
+        };
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_focus();
+        }
+        let Tokens { access, refresh } = done?;
+        Ok(Keys {
+            stored: refresh.ok_or_else(|| {
+                Fail::other("The provider did not allow Talaria to stay signed in.")
+            })?,
+            outgoing: None,
+            access: Some(access),
+        })
+    };
+    run.await.map_err(|f: Fail| Refused {
+        incoming: Some(f),
+        outgoing: None,
+    })
+}
+
+#[tauri::command(async)]
+fn cancel_sign_in(sign_in: State<SignIn>) {
+    held(&sign_in.0).take();
+}
+
+#[tauri::command]
+async fn sign_in(
+    app: AppHandle,
+    core: Core<'_>,
+    settings: Settings,
+) -> std::result::Result<i64, Refused> {
+    let keys = browser(&app, &settings).await?;
+    let id = core.add_account(settings, keys).await?;
+    core.watch(id);
+    Ok(id)
+}
+
+#[tauri::command]
+async fn sign_in_again(
+    app: AppHandle,
+    core: Core<'_>,
+    account: i64,
+) -> std::result::Result<(), Refused> {
+    let a = store::account(&core.read(), account).map_err(|f| Refused {
+        incoming: Some(f),
+        outgoing: None,
+    })?;
+    let keys = browser(&app, &a.settings).await?;
+    core.change_keys(account, keys).await
+}
+
+// ---- configuration profiles
+
+/// The profile being imported. Its passwords wait here and never go to the interface.
+#[derive(Default)]
+struct Importing(Mutex<Option<Profile>>);
+
+fn read_profile(app: &AppHandle, path: &std::path::Path) -> Result<Preview> {
+    let profile = profile::read(path)?;
+    let preview = profile.preview();
+    *held(&app.state::<Importing>().0) = Some(profile);
+    Ok(preview)
+}
+
+#[tauri::command]
+async fn pick_profile(app: AppHandle) -> Result<Option<Preview>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Configuration profile", &["mobileconfig"])
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let Some(path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(|e| Fail::other(e.to_string()))?;
+    tauri::async_runtime::spawn_blocking(move || read_profile(&app, &path).map(Some))
         .await
+        .map_err(|_| Fail::other("The file could not be read."))?
+}
+
+#[tauri::command(async)]
+fn close_profile(importing: State<Importing>) {
+    held(&importing.0).take();
+}
+
+/// What the user filled in for one account of the profile. Empty passwords mean "as in the profile".
+#[derive(serde::Deserialize)]
+struct Answers {
+    index: usize,
+    name: String,
+    from_name: String,
+    email: String,
+    password: String,
+    outgoing_password: String,
+}
+
+#[tauri::command]
+async fn import_account(
+    app: AppHandle,
+    core: Core<'_>,
+    answers: Answers,
+) -> std::result::Result<i64, Refused> {
+    let (typed, typed_out) = (
+        Zeroizing::new(answers.password),
+        Zeroizing::new(answers.outgoing_password),
+    );
+    let found = {
+        let state = app.state::<Importing>();
+        let held = held(&state.0);
+        let found = held.as_ref().and_then(|p| p.accounts.get(answers.index));
+        found.map(|f| {
+            let mut s = f.settings.clone();
+            // The address also stands in for user names the profile leaves open.
+            for server in [&mut s.incoming, &mut s.outgoing] {
+                if !s.email.is_empty() && server.user == s.email {
+                    server.user.clone_from(&answers.email);
+                }
+            }
+            if s.email.is_empty() && s.incoming.user.is_empty() {
+                s.incoming.user.clone_from(&answers.email);
+            }
+            (s.name, s.from_name, s.email) = (answers.name, answers.from_name, answers.email);
+            let or = |typed: Zeroizing<String>, kept: &Option<Zeroizing<String>>| {
+                if typed.is_empty() {
+                    kept.clone()
+                } else {
+                    Some(typed)
+                }
+            };
+            (s, or(typed, &f.incoming), or(typed_out, &f.outgoing))
+        })
+    };
+    let refused = |text: &str| Refused {
+        incoming: Some(Fail::other(text)),
+        outgoing: None,
+    };
+    let (settings, incoming, outgoing) =
+        found.ok_or_else(|| refused("The profile is no longer open. Open it again."))?;
+    let keys = if settings.provider.is_some() {
+        browser(&app, &settings).await?
+    } else {
+        Keys {
+            stored: incoming.ok_or_else(|| refused("Enter the password."))?,
+            outgoing,
+            access: None,
+        }
+    };
+    let id = core.add_account(settings, keys).await?;
+    core.watch(id);
+    Ok(id)
+}
+
+/// Dropped files are read here, so that the interface never names a path to read.
+fn dropped(app: &AppHandle, event: &DragDropEvent) {
+    let profile = |paths: &[std::path::PathBuf]| {
+        let is = |p: &&std::path::PathBuf| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mobileconfig"))
+        };
+        paths.iter().find(is).cloned()
+    };
+    match event {
+        DragDropEvent::Enter { paths, .. } => {
+            let _ = app.emit("profile-over", profile(paths).is_some());
+        }
+        DragDropEvent::Drop { paths, .. } => {
+            let _ = app.emit("profile-over", false);
+            if let Some(path) = profile(paths) {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = match read_profile(&app, &path) {
+                        Ok(p) => app.emit("profile", p),
+                        Err(f) => app.emit("profile-refused", f),
+                    };
+                });
+            }
+        }
+        DragDropEvent::Leave => drop(app.emit("profile-over", false)),
+        _ => {}
+    }
+}
+
+#[tauri::command(async)]
+fn set_leave_on_server(core: Core, account: i64, on: bool) -> Result<()> {
+    core.set_leave_on_server(account, on)
 }
 
 #[tauri::command(async)]
@@ -274,6 +497,13 @@ fn main() {
                 responder.respond(respond(page(&core, &req).await, images));
             });
         })
+        .manage(SignIn::default())
+        .manage(Importing::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(e) = event {
+                dropped(window.app_handle(), e);
+            }
+        })
         .setup(|app| {
             let mut dir = app.path().app_local_data_dir()?;
             if cfg!(debug_assertions)
@@ -321,6 +551,14 @@ fn main() {
             detect_settings,
             add_account,
             change_password,
+            providers,
+            sign_in,
+            sign_in_again,
+            cancel_sign_in,
+            pick_profile,
+            close_profile,
+            import_account,
+            set_leave_on_server,
             remove_account,
             send,
             outbox,

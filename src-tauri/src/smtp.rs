@@ -12,6 +12,7 @@ use lettre::transport::smtp::extension::ClientId;
 use tokio::time::timeout;
 
 use crate::error::{Fail, Kind, Result};
+use crate::login::Login;
 use crate::store::{Server, Tls};
 use crate::tls;
 
@@ -44,7 +45,7 @@ async fn within<T>(
         .map_err(|e| fail(host, &e))
 }
 
-pub async fn connect(server: &Server, password: &str) -> Result<AsyncSmtpConnection> {
+pub async fn connect(server: &Server, login: &Login) -> Result<AsyncSmtpConnection> {
     let host = server.host.as_str();
     let broken = |e: Error| Fail::new(Kind::Tls, e.to_string());
     let mut params = TlsParameters::builder(host.to_owned());
@@ -92,16 +93,22 @@ pub async fn connect(server: &Server, password: &str) -> Result<AsyncSmtpConnect
         }
     };
     debug_assert!(conn.is_encrypted());
-    let login = Credentials::new(server.user.clone(), password.to_owned());
-    match timeout(
-        WAIT,
-        conn.auth(&[Mechanism::Plain, Mechanism::Login], &login),
-    )
-    .await
-    {
+    // Some profiles describe an outgoing server that takes mail without a sign-in.
+    if server.user.is_empty() {
+        return Ok(conn);
+    }
+    let who = Credentials::new(server.user.clone(), login.secret().to_owned());
+    let how: &[Mechanism] = if login.is_token() {
+        &[Mechanism::Xoauth2]
+    } else {
+        &[Mechanism::Plain, Mechanism::Login]
+    };
+    match timeout(WAIT, conn.auth(how, &who)).await {
         Err(_) => Err(Fail::timeout(host)),
         Ok(Ok(_)) => Ok(conn),
-        Ok(Err(e)) if e.is_permanent() => Err(crate::imap::refused(host, &reason(&e), password)),
+        Ok(Err(e)) if e.is_permanent() => Err(login.refused(host, &reason(&e))),
+        // Some servers refuse a token with one more challenge, which lettre does not answer.
+        Ok(Err(e)) if e.is_client() && login.is_token() => Err(login.refused(host, "")),
         Ok(Err(e)) if e.is_client() => Err(Fail::other(format!(
             "{host} does not accept a password for sending."
         ))),
@@ -215,6 +222,10 @@ mod tests {
         }
     }
 
+    fn password() -> Login {
+        Login::Password("pw".to_owned().into())
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum Script {
         Accept,
@@ -276,7 +287,7 @@ mod tests {
     /// Returns the outcome and whether the point of no return was recorded.
     async fn run(script: Script) -> (Option<Kind>, bool) {
         let server = fake(script).await;
-        let mut conn = connect(&server, "pw").await.unwrap();
+        let mut conn = connect(&server, &password()).await.unwrap();
         let a = |s| address(s).unwrap();
         let marked = AtomicBool::new(false);
         let out = deliver(
@@ -311,6 +322,43 @@ mod tests {
         assert_eq!(e, (Some(Kind::Other), false));
     }
 
+    /// Microsoft answers 535, Google sends a challenge with the reason first.
+    #[tokio::test]
+    async fn a_refused_token_asks_for_a_new_sign_in() {
+        for no in ["535 5.7.3 Authentication unsuccessful\r\n", "334 eyJ9\r\n"] {
+            let (listener, acceptor) = tls::test_listener().await;
+            let port = listener.local_addr().unwrap().port();
+            let heard = tokio::spawn(async move {
+                drop(listener.accept().await); // the probe
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
+                s.write_all(b"220 fake\r\n").await.unwrap();
+                let mut line = String::new();
+                s.read_line(&mut line).await.unwrap();
+                s.write_all(b"250-fake\r\n250 AUTH LOGIN XOAUTH2\r\n")
+                    .await
+                    .unwrap();
+                line.clear();
+                s.read_line(&mut line).await.unwrap();
+                s.write_all(no.as_bytes()).await.unwrap();
+                line
+            });
+            let server = Server {
+                host: "localhost".into(),
+                port,
+                tls: Tls::Implicit,
+                user: "u".into(),
+            };
+            let login = Login::Token("t".to_owned().into());
+            let f = connect(&server, &login).await.err().unwrap();
+            assert_eq!(f.kind, Kind::Auth, "{no}");
+            assert_eq!(
+                heard.await.unwrap().trim_end(),
+                "AUTH XOAUTH2 dXNlcj11AWF1dGg9QmVhcmVyIHQBAQ=="
+            );
+        }
+    }
+
     #[tokio::test]
     async fn no_encryption_means_no_password() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -336,7 +384,10 @@ mod tests {
             tls: Tls::Starttls,
             user: "u".into(),
         };
-        assert_eq!(connect(&server, "pw").await.err().unwrap().kind, Kind::Tls);
+        assert_eq!(
+            connect(&server, &password()).await.err().unwrap().kind,
+            Kind::Tls
+        );
         assert!(!heard.await.unwrap().contains("AUTH"));
     }
 }

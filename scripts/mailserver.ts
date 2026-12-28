@@ -37,7 +37,7 @@ if (!existsSync(store) || !existsSync(cert)) {
 if (process.argv.includes("--prepare")) process.exit(0);
 
 const server = Bun.spawn(["java", `-Dgreenmail.tls.keystore.file=${store}`, "-Dgreenmail.hostname=127.0.0.1",
-  "-Dgreenmail.smtps.port=3465", "-Dgreenmail.imaps.port=3993", "-Dgreenmail.smtp.port=3025",
+  "-Dgreenmail.smtps.port=3465", "-Dgreenmail.imaps.port=3993", "-Dgreenmail.pop3s.port=3995", "-Dgreenmail.smtp.port=3025",
   "-Dgreenmail.users=ann:secret@example.test,bob:secret@example.test", "-jar", jar], { stdout: "ignore", stderr: "inherit" });
 process.on("SIGINT", () => server.kill());
 
@@ -88,6 +88,6 @@ await deliver([
     .map((text, i) => talk(i + 1, i % 2 ? "Jonas Lindqvist <p1@example.test>" : "Ines Okafor <p2@example.test>", text)),
   `From: Harbour Office <office@example.test>\nTo: bob@example.test\nSubject: Mooring fees 2027\nMessage-ID: <h1@seed>\nDate: ${at(30)}\nContent-Type: text/plain; charset=utf-8\n\nThe fees stay the same.`,
 ], "bob");
-console.log(`Ready. ann@example.test and bob@example.test, password "secret", IMAP localhost:3993, SMTP localhost:3465, both TLS.
+console.log(`Ready. ann@example.test and bob@example.test, password "secret", IMAP localhost:3993, POP3 localhost:3995, SMTP localhost:3465, all TLS.
 Start the app with TALARIA_TEST_CA=${cert}`);
 await server.exited;

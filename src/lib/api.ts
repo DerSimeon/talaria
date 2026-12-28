@@ -3,11 +3,26 @@ import { invoke } from "@tauri-apps/api/core";
 export type Kind = "auth" | "offline" | "tls" | "uncertain" | "other";
 export type Fail = { kind: Kind; message: string };
 export type Server = { host: string; port: number; tls: "implicit" | "starttls"; user: string };
-export type Settings = { name: string; from_name: string; email: string; incoming: Server; outgoing: Server };
+export type Protocol = "imap" | "pop3";
+export type Settings = {
+  name: string; from_name: string; email: string; protocol: Protocol;
+  /** The service that signs this account in with the browser. */
+  provider: string | null;
+  leave_on_server: boolean; incoming: Server; outgoing: Server;
+};
+/** ready: this build has an app ID for the service. */
+export type Provider = { id: string; name: string; ready: boolean };
 export type Status = { syncing: boolean; synced: boolean; fail: Fail | null };
 export type Account = Settings & { id: number; status: Status; color: number; refresh_secs: number };
 export type Refused = { incoming: Fail | null; outgoing: Fail | null };
-export type Found = { incoming: Server; outgoing: Server; needs_oauth: boolean };
+export type Found = { imap: Server | null; pop3: Server | null; outgoing: Server; provider: string | null; needs_oauth: boolean };
+export type Signature = { state: "unsigned" | "unchecked" | "broken" } | { state: "trusted" | "unknown"; signer: string };
+/** An Apple profile. Its passwords stay in Rust; this only says which ones it has. */
+export type Profile = {
+  name: string; organization: string; signature: Signature;
+  accounts: (Settings & { has_incoming: boolean; has_outgoing: boolean; one_password: boolean; note: string | null })[];
+};
+export type Answers = { index: number; name: string; from_name: string; email: string; password: string; outgoing_password: string };
 export type Box = { key: string; name: string; role: string | null; count: number };
 export type List = { ids: number[]; dates: number[]; threads: number[] };
 export type Person = { name: string; addr: string };
@@ -55,6 +70,14 @@ export const api = {
   detect: (email: string) => invoke<Found | null>("detect_settings", { email }),
   addAccount: (settings: Settings, password: string) => invoke<number>("add_account", { settings, password }),
   changePassword: (account: number, password: string) => invoke<void>("change_password", { account, password }),
+  providers: () => invoke<Provider[]>("providers"),
+  signIn: (settings: Settings) => invoke<number>("sign_in", { settings }),
+  signInAgain: (account: number) => invoke<void>("sign_in_again", { account }),
+  cancelSignIn: () => invoke<void>("cancel_sign_in"),
+  pickProfile: () => invoke<Profile | null>("pick_profile"),
+  closeProfile: () => invoke<void>("close_profile"),
+  importAccount: (answers: Answers) => invoke<number>("import_account", { answers }),
+  setLeaveOnServer: (account: number, on: boolean) => invoke<void>("set_leave_on_server", { account, on }),
   removeAccount: (account: number) => invoke<void>("remove_account", { account }),
   send: (draft: Draft) => invoke<void>("send", { draft }),
   outbox: () => invoke<Waiting[]>("outbox"),
@@ -66,5 +89,10 @@ export const api = {
 
 /** Rust sends { message }; anything else is a bug worth seeing. */
 export const reason = (e: unknown) => (e as Fail)?.message ?? String(e);
+/** Setup commands say which server refused. */
+export const refusal = (e: unknown): Refused => {
+  const r = e as Refused;
+  return r?.incoming || r?.outgoing ? r : { incoming: { kind: "other", message: reason(e) }, outgoing: null };
+};
 /** Pages of the mail: scheme live on a different address per platform. */
 export const mailUrl = (path: string) => (navigator.userAgent.includes("Windows") ? "http://mail.localhost/" : "mail://localhost/") + path;

@@ -6,11 +6,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::*;
+use crate::oauth::tests::{EXTRA, endpoint, grant};
 use crate::store::Tls;
 
 struct Mail {
     java: Child,
-    ports: [u16; 4], // smtp, smtps, imap, imaps
+    ports: [u16; 5], // smtp, smtps, imap, imaps, pop3s
 }
 
 impl Drop for Mail {
@@ -25,17 +26,20 @@ fn files() -> PathBuf {
 }
 
 async fn server() -> Mail {
-    let free = [(); 4].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let free = [(); 5].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     server_on(free.map(|l| l.local_addr().unwrap().port())).await
 }
 
-async fn server_on(ports: [u16; 4]) -> Mail {
+async fn server_on(ports: [u16; 5]) -> Mail {
     let jar = files().join("greenmail-2.1.19.jar");
     assert!(jar.exists(), "run `bun run mailserver --prepare` first");
     let root = std::fs::read(files().join("server.der")).unwrap();
     crate::tls::TEST_ROOTS.lock().unwrap().push(root);
     let mut java = Command::new("java");
-    for (name, port) in ["smtp", "smtps", "imap", "imaps"].iter().zip(ports) {
+    for (name, port) in ["smtp", "smtps", "imap", "imaps", "pop3s"]
+        .iter()
+        .zip(ports)
+    {
         java.arg(format!("-Dgreenmail.{name}.port={port}"));
     }
     let java = java
@@ -86,6 +90,9 @@ impl Mail {
             name: who.into(),
             from_name: format!("{who} Ünal"),
             email: format!("{who}@example.test"),
+            protocol: Protocol::Imap,
+            provider: None,
+            leave_on_server: true,
             incoming: at(inc),
             outgoing: at(out),
         }
@@ -104,11 +111,15 @@ impl Drop for App {
     }
 }
 
+fn secret() -> Keys {
+    Keys::password("secret")
+}
+
 async fn app(s: Settings) -> App {
     creds::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let core = Engine::new(&dir.path().join("t.db"), |_| {}).unwrap();
-    let id = core.add_account(s, "secret").await.unwrap();
+    let id = core.add_account(s, secret()).await.unwrap();
     core.refresh(id).await;
     assert!(core.status(id).fail.is_none(), "{:?}", core.status(id));
     App {
@@ -286,9 +297,12 @@ async fn flags_and_moves_reach_the_server() {
 async fn wrong_passwords_and_lost_connections_are_told_apart() {
     let mail = server().await;
     creds::init().unwrap();
-    let refused = Engine::check(&mail.settings("ann", Tls::Implicit), "wrong")
-        .await
-        .unwrap_err();
+    let refused = Engine::check(
+        &mail.settings("ann", Tls::Implicit),
+        &Keys::password("wrong"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.incoming.unwrap().kind, Kind::Auth);
     assert_eq!(refused.outgoing.unwrap().kind, Kind::Auth);
 
@@ -338,7 +352,7 @@ async fn an_untrusted_certificate_stops_the_connection() {
     let mut s = mail.settings("ann", Tls::Implicit);
     s.incoming.host = "127.0.0.1".into(); // the certificate is for localhost
     s.outgoing.host = "127.0.0.1".into();
-    let refused = Engine::check(&s, "secret").await.unwrap_err();
+    let refused = Engine::check(&s, &secret()).await.unwrap_err();
     assert_eq!(refused.incoming.unwrap().kind, Kind::Tls);
     assert_eq!(refused.outgoing.unwrap().kind, Kind::Tls);
 }
@@ -350,8 +364,8 @@ async fn new_mail_is_pushed_and_accounts_do_not_hold_each_other_up() {
     let a = app(one.settings("ann", Tls::Implicit)).await;
     let mut s = two.settings("bob", Tls::Implicit);
     s.name = "Second".into();
-    let second = a.core.add_account(s.clone(), "secret").await.unwrap();
-    let twice = a.core.add_account(s, "secret").await.unwrap_err();
+    let second = a.core.add_account(s.clone(), secret()).await.unwrap();
+    let twice = a.core.add_account(s, secret()).await.unwrap_err();
     assert!(twice.incoming.unwrap().message.contains("already"));
 
     // The next regular check is five minutes away, so only push can be this fast.
@@ -446,4 +460,203 @@ async fn a_conversation_is_handled_as_one() {
 fn retries_slow_down() {
     let secs: Vec<u64> = (0..8).map(|n| backoff(n).as_secs()).collect();
     assert_eq!(secs, [5, 10, 20, 40, 80, 160, 300, 300]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pop3_downloads_once_and_deletes_only_what_is_stored() {
+    let mail = server().await;
+    let mut s = mail.settings("ann", Tls::Implicit);
+    s.protocol = Protocol::Pop3;
+    s.incoming.port = mail.ports[4];
+    let a = app(s.clone()).await;
+    for n in 0..3 {
+        a.core
+            .send(a.draft("ann@example.test", &format!("p{n}")))
+            .await
+            .unwrap();
+    }
+    a.core.refresh(a.id).await;
+    a.core.refresh(a.id).await;
+    assert!(a.core.status(a.id).fail.is_none());
+    assert_eq!(
+        a.mail("inbox").len(),
+        3,
+        "a second look brings nothing twice"
+    );
+    assert_eq!(a.mail("sent").len(), 3);
+    let id = |a: &App, s: &str| a.mail("inbox").iter().find(|m| m.subject == s).unwrap().id;
+    let (view, _) = a.core.view(id(&a, "p0")).await.unwrap();
+    assert!(view.text.unwrap().contains("\n.dot"));
+
+    // Filing works without folders on the server, and what is deleted does not come back.
+    a.core
+        .act(&[id(&a, "p0")], Action::Star, false)
+        .await
+        .unwrap();
+    a.core
+        .act(&[id(&a, "p0")], Action::Archive, false)
+        .await
+        .unwrap();
+    a.core
+        .act(&[id(&a, "p1")], Action::Trash, false)
+        .await
+        .unwrap();
+    let binned = a.mail("trash")[0].id;
+    a.core.act(&[binned], Action::Erase, false).await.unwrap();
+    a.core.refresh(a.id).await;
+    assert_eq!(a.mail("inbox").len(), 1);
+    assert!(a.mail("trash").is_empty() && a.mail("archive")[0].flagged);
+
+    // Mail is left on the server by default: a second PC still gets all of it.
+    let b = app(s.clone()).await;
+    assert_eq!(b.mail("inbox").len(), 3);
+    // Until told otherwise. Then the server is emptied and the PC keeps everything.
+    b.core.set_leave_on_server(b.id, false).unwrap();
+    b.core.refresh(b.id).await;
+    assert!(
+        b.core.status(b.id).fail.is_none(),
+        "{:?}",
+        b.core.status(b.id)
+    );
+    assert_eq!(b.mail("inbox").len(), 3);
+    assert!(app(s).await.mail("inbox").is_empty());
+}
+
+/// Speaks just enough IMAP and SMTP for one empty mailbox, and takes only the current token.
+async fn token_server(token: Arc<Mutex<&'static str>>) -> [u16; 2] {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut ports = [0; 2];
+    for (at, smtp) in [(0, false), (1, true)] {
+        let (listener, acceptor) = crate::tls::test_listener().await;
+        ports[at] = listener.local_addr().unwrap().port();
+        let token = token.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, token) = (acceptor.clone(), token.clone());
+                tokio::spawn(async move {
+                    // The SMTP client probes first and hangs up.
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut s = BufReader::new(tls);
+                    let good = || {
+                        let line = crate::login::xoauth2("ann@example.test", *lock(&token));
+                        crate::login::base64(&line).to_string()
+                    };
+                    let hello = if smtp { "220 hi" } else { "* OK hi" };
+                    let _ = s.write_all(format!("{hello}\r\n").as_bytes()).await;
+                    let mut line = String::new();
+                    while s.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let (tag, rest) = line
+                            .trim_end()
+                            .split_once(' ')
+                            .unwrap_or((line.trim_end(), ""));
+                        let answer = if smtp {
+                            match tag {
+                                "EHLO" => "250-x\r\n250 AUTH XOAUTH2".to_owned(),
+                                "AUTH" if rest == format!("XOAUTH2 {}", good()) => "235 ok".into(),
+                                "AUTH" => "535 5.7.3 no".into(),
+                                _ => "250 ok".into(),
+                            }
+                        } else {
+                            match rest.split(' ').next().unwrap() {
+                                "AUTHENTICATE" => {
+                                    let _ = s.write_all(b"+ \r\n").await;
+                                    let mut said = String::new();
+                                    let _ = s.read_line(&mut said).await;
+                                    let ok = said.trim_end() == good();
+                                    format!(
+                                        "{tag} {}",
+                                        if ok {
+                                            "OK in"
+                                        } else {
+                                            "NO AUTHENTICATE failed."
+                                        }
+                                    )
+                                }
+                                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK"),
+                                "LIST" => format!("* LIST () \"/\" INBOX\r\n{tag} OK done"),
+                                "EXAMINE" => format!(
+                                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK done"
+                                ),
+                                _ => format!("{tag} OK done"),
+                            }
+                        };
+                        let _ = s.write_all(format!("{answer}\r\n").as_bytes()).await;
+                        line.clear();
+                    }
+                });
+            }
+        });
+    }
+    ports
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_are_renewed_silently_until_the_provider_says_no() {
+    let gone = (400, r#"{"error":"invalid_grant"}"#.to_owned());
+    let (mut p, asked) = endpoint(vec![grant("A2", "R2", 3600), (503, String::new()), gone]).await;
+    p.id = "renewal-test".into();
+    EXTRA.lock().unwrap().push(Box::leak(Box::new(p)));
+    let token = Arc::new(Mutex::new("A1"));
+    let ports = token_server(token.clone()).await;
+    let at = |port| Server {
+        host: "localhost".into(),
+        port,
+        tls: Tls::Implicit,
+        user: "ann@example.test".into(),
+    };
+    let s = Settings {
+        name: "Work".into(),
+        from_name: String::new(),
+        email: "ann@example.test".into(),
+        protocol: Protocol::Imap,
+        provider: Some("renewal-test".into()),
+        leave_on_server: true,
+        incoming: at(ports[0]),
+        outgoing: at(ports[1]),
+    };
+    let signed_in = |access: &str, refresh: &str| Keys {
+        stored: refresh.to_owned().into(),
+        outgoing: None,
+        access: Some(Access::for_test(access)),
+    };
+    creds::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Engine::new(&dir.path().join("t.db"), |_| {}).unwrap();
+    let id = core.add_account(s, signed_in("A1", "R1")).await.unwrap();
+    let a = App {
+        core,
+        id,
+        _dir: dir,
+    };
+    let secret = store::account(&a.core.db(), id).unwrap().secret;
+    let kind = |a: &App| a.core.status(id).fail.map(|f| f.kind);
+    a.core.refresh(id).await;
+    assert_eq!(kind(&a), None);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "a good token is used as it is"
+    );
+
+    // The server stops taking the token early: renewed without a word, and the new key is stored.
+    *lock(&token) = "A2";
+    *a.core.live(id).syncing.lock().await = None;
+    a.core.refresh(id).await;
+    assert_eq!(kind(&a), None);
+    assert!(asked.lock().unwrap()[0].contains("refresh_token=R1"));
+    assert_eq!(creds::get(&secret).unwrap().unwrap().as_str(), "R2");
+
+    // Trouble at the provider is no reason to bother the user. A refusal is.
+    *lock(&token) = "A3";
+    for want in [Kind::Offline, Kind::Auth] {
+        *a.core.live(id).syncing.lock().await = None;
+        a.core.refresh(id).await;
+        assert_eq!(kind(&a), Some(want));
+    }
+    assert!(asked.lock().unwrap()[2].contains("refresh_token=R2"));
+    a.core.change_keys(id, signed_in("A3", "R3")).await.unwrap();
+    a.core.refresh(id).await;
+    assert_eq!(kind(&a), None);
+    assert_eq!(creds::get(&secret).unwrap().unwrap().as_str(), "R3");
 }

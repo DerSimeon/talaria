@@ -4,14 +4,19 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Server, Tls};
+use crate::oauth::{PROVIDERS, Provider as SignIn};
+use crate::store::{Protocol, Server, Tls};
 use crate::tls;
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Found {
-    pub incoming: Server,
+    /// At least one of the two is there.
+    pub imap: Option<Server>,
+    pub pop3: Option<Server>,
     pub outgoing: Server,
-    /// The provider wants a browser sign-in and refuses passwords.
+    /// Entry in providers.json, if this one signs in with the browser.
+    pub provider: Option<String>,
+    /// Passwords are refused, and Talaria does not know the provider's sign-in.
     pub needs_oauth: bool,
 }
 
@@ -77,16 +82,17 @@ fn pick(entries: &[Entry], kind: &str, email: &str) -> Option<(Server, bool)> {
 
 fn read(xml: &str, email: &str) -> Option<Found> {
     let p = quick_xml::de::from_str::<Config>(xml).ok()?.provider;
-    let (incoming, a) = pick(&p.incoming, "imap", email)?;
-    let (outgoing, b) = pick(&p.outgoing, "smtp", email)?;
-    // Microsoft's published entry still lists passwords, which its servers have stopped accepting.
-    let microsoft = [".office365.com", ".outlook.com"]
-        .iter()
-        .any(|h| incoming.host.ends_with(h));
+    let imap = pick(&p.incoming, "imap", email);
+    let pop3 = pick(&p.incoming, "pop3", email);
+    let (outgoing, a) = pick(&p.outgoing, "smtp", email)?;
+    let (first, b) = imap.as_ref().or(pop3.as_ref())?;
+    let provider = SignIn::of_host(&first.host).map(|p| p.id.clone());
     Some(Found {
-        incoming,
+        needs_oauth: provider.is_none() && (a || *b),
+        provider,
+        imap: imap.map(|(s, _)| s),
+        pop3: pop3.map(|(s, _)| s),
         outgoing,
-        needs_oauth: a || b || microsoft,
     })
 }
 
@@ -120,8 +126,30 @@ async fn answers(host: String, port: u16) -> Option<(String, u16)> {
     }
 }
 
-/// Asks the domain itself, then Mozilla's public directory, then tries the usual names. A guessed
-/// server must present a certificate valid for its name.
+/// Company domains rarely say where their mail is, but the sign-in service knows its customers.
+async fn hosted(client: &reqwest::Client, domain: &str, email: &str) -> Option<Found> {
+    for p in PROVIDERS.iter() {
+        let Some(check) = &p.domain_check else {
+            continue;
+        };
+        if download(client, &check.replace("{domain}", domain))
+            .await
+            .is_some()
+        {
+            return Some(Found {
+                imap: Some(p.incoming(Protocol::Imap, email)),
+                pop3: Some(p.incoming(Protocol::Pop3, email)),
+                outgoing: p.outgoing(email),
+                provider: Some(p.id.clone()),
+                needs_oauth: false,
+            });
+        }
+    }
+    None
+}
+
+/// Asks the domain itself, then Mozilla's public directory, then tries the usual names, then asks
+/// the known sign-in services. A guessed server must present a certificate valid for its name.
 pub async fn detect(email: &str) -> Option<Found> {
     let domain = domain_of(email)?;
     let client = reqwest::Client::builder()
@@ -140,11 +168,13 @@ pub async fn detect(email: &str) -> Option<Found> {
         return Some(found);
     }
     let at = |prefix: &str| format!("{prefix}.{domain}");
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, c, d, e, f) = tokio::join!(
         answers(at("imap"), 993),
         answers(at("mail"), 993),
         answers(at("smtp"), 465),
-        answers(at("mail"), 465)
+        answers(at("mail"), 465),
+        answers(at("pop"), 995),
+        answers(at("mail"), 995)
     );
     let server = |(host, port)| Server {
         host,
@@ -152,11 +182,17 @@ pub async fn detect(email: &str) -> Option<Found> {
         tls: Tls::Implicit,
         user: email.into(),
     };
-    Some(Found {
-        incoming: server(a.or(b)?),
-        outgoing: server(c.or(d)?),
-        needs_oauth: false,
-    })
+    let (imap, pop3) = (a.or(b).map(server), e.or(f).map(server));
+    match c.or(d) {
+        Some(out) if imap.is_some() || pop3.is_some() => Some(Found {
+            imap,
+            pop3,
+            outgoing: server(out),
+            provider: None,
+            needs_oauth: false,
+        }),
+        _ => hosted(&client, &domain, email).await,
+    }
 }
 
 #[cfg(test)]
@@ -172,16 +208,21 @@ mod tests {
             <incomingServer type="imap"><hostname>imap.example.test</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILLOCALPART%</username><authentication>OAuth2</authentication><authentication>password-cleartext</authentication></incomingServer>
             <documentation url="x"><descr>y</descr></documentation></emailProvider></clientConfig>"#;
         let f = read(xml, "ann@example.test").unwrap();
+        let imap = f.imap.unwrap();
         assert_eq!(
-            (f.incoming.host.as_str(), f.incoming.user.as_str()),
+            (imap.host.as_str(), imap.user.as_str()),
             ("imap.example.test", "ann")
         );
+        assert_eq!(f.pop3.unwrap().port, 995);
         assert_eq!(
             (f.outgoing.host.as_str(), f.outgoing.port, f.outgoing.tls),
             ("smtp.example.test", 587, Tls::Starttls)
         );
         assert!(!f.needs_oauth);
         assert!(read(&xml.replace(">SSL<", ">plain<"), "ann@example.test").is_none());
+        let theirs = xml.replace("imap.example.test", "outlook.office365.com");
+        let theirs = read(&theirs, "ann@example.test").unwrap();
+        assert_eq!(theirs.provider.as_deref(), Some("microsoft"));
         assert!(
             read(
                 &xml.replace(
@@ -216,12 +257,20 @@ mod tests {
     #[ignore]
     async fn live_lookup() {
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (gmail, outlook) = tokio::join!(detect("x@gmail.com"), detect("x@outlook.com"));
+        let client = reqwest::Client::builder().https_only(true).build().unwrap();
+        let (gmail, outlook, company) = tokio::join!(
+            detect("x@gmail.com"),
+            detect("x@outlook.com"),
+            hosted(&client, "contoso.com", "x@contoso.com")
+        );
         let gmail = gmail.unwrap();
         assert_eq!(
-            (gmail.incoming.host.as_str(), gmail.needs_oauth),
+            (gmail.imap.unwrap().host.as_str(), gmail.needs_oauth),
             ("imap.gmail.com", false)
         );
-        assert!(outlook.unwrap().needs_oauth);
+        let outlook = outlook.unwrap();
+        assert_eq!(outlook.provider.as_deref(), Some("microsoft"));
+        assert_eq!(outlook.outgoing.host, "smtp-mail.outlook.com");
+        assert_eq!(company.unwrap().outgoing.host, "smtp.office365.com");
     }
 }

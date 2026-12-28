@@ -2,10 +2,11 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Refused, type Waiting } from "./lib/api";
+  import { api, reason, type Account, type Action, type Box, type CoreEvent, type Draft, type Line, type List, type Profile, type Provider, type Refused, type Waiting } from "./lib/api";
   import Composer from "./lib/Composer.svelte";
   import { answer, fromMailto, initials, type ReplyMode } from "./lib/format";
   import Icon from "./lib/Icon.svelte";
+  import Import from "./lib/Import.svelte";
   import MessageList from "./lib/MessageList.svelte";
   import Reader from "./lib/Reader.svelte";
   import Setup from "./lib/Setup.svelte";
@@ -31,12 +32,16 @@
   let reading = $state(0);
   let version = $state(0);
   let adding = $state(false);
+  let profile = $state.raw<Profile | null>(null);
+  /** A profile is being dragged over the window. */
+  let over = $state(false);
+  let providers = $state.raw<Provider[]>([]);
   /** The account a dialog is about. */
   let about = $state(0);
   let waiting = $state.raw<Waiting[]>([]);
   let writing = $state<{ draft: Draft; note: string } | null>(null);
   let toast = $state("");
-  let dialog = $state<"" | "keys" | "account" | "password" | "erase">("");
+  let dialog = $state<"" | "keys" | "account" | "password" | "remove" | "erase">("");
   let erasing = $state.raw<number[]>([]);
   let password = $state("");
   let refused = $state("");
@@ -158,10 +163,14 @@
         else if (e.type === "changed") { if (!account || e.account === account) changed(); else loadUnread(); }
         else { const a = find(e.account); if (a) a.status = e.status; }
       }),
+      listen<boolean>("profile-over", ({ payload }) => (over = payload)),
+      listen<Profile>("profile", ({ payload }) => openProfile(payload)),
+      listen<{ message: string }>("profile-refused", ({ payload }) => say(payload.message)),
       listen<string>("mailto", ({ payload }) => write(fromMailto(payload, writer()))),
     ];
     (async () => {
       await Promise.all(off);
+      providers = await api.providers();
       await loadAccounts();
       await Promise.all([load(true), loadUnread(), loadOutbox()]);
       const kept = localStorage.getItem("draft");
@@ -308,8 +317,13 @@
       busy = false;
     }
   }
+  function openProfile(p: Profile) {
+    if (writing) { api.closeProfile(); return say("Finish or close the message you are writing first."); }
+    modal?.close();
+    profile = p;
+  }
   async function added(id: number) {
-    adding = false;
+    [adding, profile] = [false, null];
     await loadAccounts();
     show("inbox", id);
   }
@@ -317,6 +331,23 @@
     if (writing) return say("Finish or close the message you are writing first.");
     modal?.close();
     adding = true;
+  }
+  async function signInAgain(id: number) {
+    [busy, refused] = [true, ""];
+    try {
+      await api.signInAgain(id);
+      modal?.close();
+    } catch (e) {
+      const r = e as Refused;
+      refused = (r.incoming ?? r.outgoing)?.message ?? reason(e);
+    } finally {
+      busy = false;
+    }
+  }
+  async function setLeave(on: boolean) {
+    if (!who) return;
+    who.leave_on_server = on;
+    await api.setLeaveOnServer(who.id, on).catch((e) => (refused = reason(e)));
   }
   const refresh = () => scope.forEach((a) => api.refresh(a.id));
   async function setInterval(secs: number) {
@@ -337,7 +368,7 @@
       refresh();
       return;
     }
-    if (dialog || adding || !accounts?.length) return;
+    if (dialog || adding || profile || !accounts?.length) return;
     if (e.ctrlKey && !e.altKey && e.key >= "1" && e.key <= "9") {
       const to = [...(several ? [0] : []), ...accounts.map((a) => a.id)][+e.key - 1];
       if (to !== undefined) { e.preventDefault(); show("inbox", to); }
@@ -368,10 +399,12 @@
 
 {#if failed}
   <div class="empty" role="alert"><h2>Talaria could not start</h2><p>{failed}</p></div>
+{:else if profile}
+  {#key profile}<Import {profile} {added} close={() => (profile = null)} />{/key}
 {:else if accounts && !accounts.length}
-  <Setup {added} />
+  <Setup {added} opened={openProfile} />
 {:else if adding}
-  <Setup {added} cancel={() => (adding = false)} />
+  <Setup {added} cancel={() => (adding = false)} opened={openProfile} />
 {:else if accounts}
   <div class={["app", open && "open"]}>
     <div class="bar">
@@ -429,7 +462,7 @@
       {#each broken as a (a.id)}
         <div class="banner">
           <span>{#if several}<b>{a.name}:</b> {/if}{a.status.fail?.message}</span>
-          {#if a.status.fail?.kind === "auth"}<button type="button" class="tb" onclick={() => ask("password", a.id)}>Enter password</button>{/if}
+          {#if a.status.fail?.kind === "auth"}<button type="button" class="tb" onclick={() => ask("password", a.id)}>{a.provider ? "Sign in again" : "Enter password"}</button>{/if}
           <button type="button" class="tb" onclick={() => api.refresh(a.id)}>Try again</button>
         </div>
       {/each}
@@ -479,7 +512,7 @@
 {/if}
 
 {#if dialog}
-  <dialog bind:this={modal} onclose={() => (dialog = "")} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: "Enter password", erase: "Delete forever" }[dialog]}>
+  <dialog bind:this={modal} onclose={() => { if (busy && dialog === "password") api.cancelSignIn(); dialog = ""; }} aria-label={{ keys: "Keyboard shortcuts", account: "Account", password: who?.provider ? "Sign in again" : "Enter password", remove: "Remove account", erase: "Delete forever" }[dialog]}>
     {#if dialog === "keys"}
       <h2>Keyboard shortcuts</h2>
       <ul class="keys">{#each KEYS as [k, what]}<li>{what}<kbd>{k}</kbd></li>{/each}</ul>
@@ -511,14 +544,35 @@
         <select value={who.refresh_secs} onchange={(e) => setInterval(+e.currentTarget.value)}>
           {#each [1, 5, 15, 30, 60] as min}<option value={min * 60}>{min === 1 ? "minute" : min === 60 ? "hour" : `${min} minutes`}</option>{/each}
         </select>
-        <small>New mail in the inbox arrives at once if the server supports it.</small></label>
-      <p class="hint">Removing the account deletes its mail and password from this PC. Mail on the server stays.</p>
+        <small>{who.protocol === "pop3" ? "POP3 cannot announce new mail, so it arrives at this pace." : "New mail in the inbox arrives at once if the server supports it."}</small></label>
+      {#if who.protocol === "pop3"}
+        <label class="tick"><input type="checkbox" checked={who.leave_on_server} onchange={(e) => setLeave(e.currentTarget.checked)} /><span>Leave mail on the server<small>{who.leave_on_server ? "Turning this off deletes everything already on this PC from the server at the next check." : "Mail is deleted from the server once it is on this PC. Then this is the only copy."}</small></span></label>
+      {/if}
       {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
       <div class="actions">
-        <button type="button" class="tb danger" disabled={busy} onclick={removeAccount}>Remove account</button>
+        <button type="button" class="tb danger" disabled={busy} onclick={() => ask("remove", about)}>Remove account…</button>
         <span class="gap"></span>
-        <button type="button" class="tb" onclick={() => ask("password", about)}>Change password</button>
+        <button type="button" class="tb" onclick={() => ask("password", about)}>{who.provider ? "Sign in again" : "Change password"}</button>
         <button type="button" class="tb" onclick={() => modal?.close()}>Close</button>
+      </div>
+    {:else if dialog === "remove" && who}
+      <h2>Remove {who.name}?</h2>
+      {#if who.protocol === "pop3"}
+        <p>This deletes the account’s mail from this PC for good. {who.leave_on_server ? "What is still on the server stays there, but sent mail and mail deleted there exists only here." : "This PC has the only copy, so it cannot be brought back."}</p>
+      {:else}<p>Its mail and password are deleted from this PC. Mail on the server stays.</p>{/if}
+      {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
+      <div class="actions">
+        <button type="button" class="tb" onclick={() => modal?.close()}>Cancel</button>
+        <button type="button" class="tb danger" disabled={busy} onclick={removeAccount}>Remove account</button>
+      </div>
+    {:else if dialog === "password" && who?.provider}
+      {const service = $derived(providers.find((p) => p.id === who?.provider)?.name ?? "your provider")}
+      <h2>Sign in again</h2>
+      <p>{service} opens in your browser. Sign in there as {who.email}.</p>
+      {#if refused}<p class="bad" role="alert">{refused}</p>{/if}
+      <div class="actions">
+        <button type="button" class="tb" onclick={() => { if (busy) api.cancelSignIn(); else modal?.close(); }}>Cancel</button>
+        <button type="button" class="tb main" disabled={busy} onclick={() => signInAgain(about)}>{busy ? "Waiting for your browser…" : `Sign in with ${service}`}</button>
       </div>
     {:else if dialog === "password" && who}
       <form onsubmit={changePassword}>
@@ -533,6 +587,7 @@
     {/if}
   </dialog>
 {/if}
+{#if over}<div class="drop">Drop the profile to see its accounts</div>{/if}
 <div class={["toast", toast && "up"]} role="status">{toast}</div>
 
 <style>
@@ -589,6 +644,7 @@
   dialog p + p { margin-top: 0.7rem; }
   dialog .bad { margin-top: 0.7rem; }
   .toast { position: fixed; left: 50%; bottom: 1.2rem; z-index: 30; max-width: calc(100vw - 32px); padding: 0.75rem 1.2rem; border-radius: var(--r); background: var(--pop); color: var(--popink); box-shadow: 0 10px 30px #0004; opacity: 0; transform: translate(-50%, 12px); transition: opacity 160ms, transform 160ms var(--ease); pointer-events: none; overflow-wrap: anywhere; }
+  .drop { position: fixed; inset: 0.5rem; z-index: 40; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); font-size: 1.3rem; font-weight: 650; }
   .toast.up { opacity: 1; transform: translate(-50%, 0); }
   @media (max-width: 1000px) {
     main { grid-template-columns: minmax(0, 1fr); }

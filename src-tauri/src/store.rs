@@ -28,6 +28,7 @@ macro_rules! words {
     };
 }
 words!(Role { Inbox = "inbox", Drafts = "drafts", Sent = "sent", Archive = "archive", Trash = "trash", Junk = "junk" });
+words!(Protocol { Imap = "imap", Pop3 = "pop3" });
 words!(Tls { Implicit = "implicit", Starttls = "starttls" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,11 @@ pub struct Settings {
     /// The sender name others see.
     pub from_name: String,
     pub email: String,
+    pub protocol: Protocol,
+    /// Entry in providers.json for accounts that sign in with the browser instead of a password.
+    pub provider: Option<String>,
+    /// For POP3: whether mail stays on the server once it is here.
+    pub leave_on_server: bool,
     pub incoming: Server,
     pub outgoing: Server,
 }
@@ -60,7 +66,7 @@ pub struct Account {
 
 pub fn accounts(db: &Connection) -> Result<Vec<Account>> {
     let mut q = db.prepare_cached(
-        "SELECT id, name, from_name, email, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color, refresh_secs
+        "SELECT id, name, from_name, email, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color, refresh_secs, in_protocol, provider, leave_on_server
          FROM accounts ORDER BY position, id",
     )?;
     let server = |r: &Row, at: usize| {
@@ -78,6 +84,9 @@ pub fn accounts(db: &Connection) -> Result<Vec<Account>> {
                 name: r.get(1)?,
                 from_name: r.get(2)?,
                 email: r.get(3)?,
+                protocol: Protocol::from_word(&r.get::<_, String>(15)?).unwrap_or(Protocol::Imap),
+                provider: r.get(16)?,
+                leave_on_server: r.get(17)?,
                 incoming: server(r, 4)?,
                 outgoing: server(r, 8)?,
             },
@@ -105,13 +114,14 @@ pub fn add_account(db: &Connection, s: &Settings, secret: &str) -> Result<i64> {
         .min_by_key(|c| used.iter().filter(|u| *u == c).count())
         .unwrap_or(0);
     db.execute(
-        "INSERT INTO accounts (name, from_name, email, auth, in_protocol, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color)
-         VALUES (?1, ?2, ?3, 'password', 'imap', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO accounts (name, from_name, email, auth, in_protocol, in_host, in_port, in_tls, in_user, out_host, out_port, out_tls, out_user, secret, color, provider, leave_on_server)
+         VALUES (?1, ?2, ?3, ?14, ?15, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?16, ?17)",
         params![
             s.name, s.from_name, s.email,
             s.incoming.host, s.incoming.port, s.incoming.tls.word(), s.incoming.user,
             s.outgoing.host, s.outgoing.port, s.outgoing.tls.word(), s.outgoing.user,
-            secret, color
+            secret, color,
+            if s.provider.is_some() { "oauth" } else { "password" }, s.protocol.word(), s.provider, s.leave_on_server
         ],
     )?;
     Ok(db.last_insert_rowid())
@@ -292,35 +302,112 @@ pub fn add_messages(
         |r| r.get(0),
     )?;
     for m in mail {
-        let s = &m.summary;
-        // A date in the future would pin the message to the top of the list for good.
-        let date = s
-            .date
-            .filter(|d| *d > 0 && *d < now() + 86_400)
-            .unwrap_or(if m.received > 0 { m.received } else { now() });
-        let whole = size.is_none();
-        let bytes = size
-            .and_then(|s| s.get(&m.uid).copied())
-            .unwrap_or(m.raw.len() as u32);
-        let added = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO messages (folder_id, uid, message_id, subject, from_name, from_addr, to_text, date, seen, flagged, answered, has_files, size, snippet, thread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            )?
-            .execute(params![
-                folder, m.uid, s.message_id, s.subject, s.from.name, s.from.addr, s.to_text, date,
-                m.flags.seen, m.flags.flagged, m.flags.answered,
-                // Only files make a message this large.
-                s.has_files || !whole, bytes, s.snippet, thread_of(&tx, account, s)?
-            ])?;
-        if added == 1 {
-            let id = tx.last_insert_rowid();
-            if whole {
-                tx.prepare_cached("INSERT INTO sources (message_id, raw) VALUES (?1, ?2)")?
-                    .execute(params![id, m.raw])?;
-            }
-            index(&tx, id, s)?;
+        let whole_size = size.map(|s| s.get(&m.uid).copied().unwrap_or(m.raw.len() as u32));
+        insert(&tx, account, folder, m, whole_size)?;
+    }
+    Ok(tx.commit()?)
+}
+
+/// `headers_of` is the size of a message of which only the headers are here.
+fn insert(
+    db: &Connection,
+    account: i64,
+    folder: i64,
+    m: &Fetched,
+    headers_of: Option<u32>,
+) -> Result<()> {
+    let s = &m.summary;
+    // A date in the future would pin the message to the top of the list for good.
+    let date = s
+        .date
+        .filter(|d| *d > 0 && *d < now() + 86_400)
+        .unwrap_or(if m.received > 0 { m.received } else { now() });
+    let whole = headers_of.is_none();
+    let bytes = headers_of.unwrap_or(m.raw.len() as u32);
+    let added = db
+        .prepare_cached(
+            "INSERT OR IGNORE INTO messages (folder_id, uid, message_id, subject, from_name, from_addr, to_text, date, seen, flagged, answered, has_files, size, snippet, thread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )?
+        .execute(params![
+            folder, m.uid, s.message_id, s.subject, s.from.name, s.from.addr, s.to_text, date,
+            m.flags.seen, m.flags.flagged, m.flags.answered,
+            // Only files make a message this large.
+            s.has_files || !whole, bytes, s.snippet, thread_of(db, account, s)?
+        ])?;
+    if added == 1 {
+        let id = db.last_insert_rowid();
+        if whole {
+            db.prepare_cached("INSERT INTO sources (message_id, raw) VALUES (?1, ?2)")?
+                .execute(params![id, m.raw])?;
         }
+        index(db, id, s)?;
+    }
+    Ok(())
+}
+
+// ---- folders that exist only on this PC, for POP3
+
+/// Finds the folder with this role or makes it. Also returns the next free uid in it.
+fn local_folder(db: &Connection, account: i64, role: Role) -> Result<(i64, u32)> {
+    let name = match role {
+        Role::Inbox => "Inbox",
+        Role::Drafts => "Drafts",
+        Role::Sent => "Sent",
+        Role::Archive => "Archive",
+        Role::Trash => "Trash",
+        Role::Junk => "Junk",
+    };
+    db.execute(
+        "INSERT OR IGNORE INTO folders (account_id, path, name, role) VALUES (?1, ?2, ?3, ?2)",
+        params![account, role.word(), name],
+    )?;
+    Ok(db.query_row(
+        "SELECT f.id, (SELECT coalesce(max(m.uid), 0) + 1 FROM messages m WHERE m.folder_id = f.id)
+         FROM folders f WHERE f.account_id = ?1 AND f.role = ?2",
+        params![account, role.word()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+pub fn pop_seen(db: &Connection, account: i64) -> Result<HashSet<String>> {
+    let mut q = db.prepare_cached("SELECT uidl FROM pop_seen WHERE account_id = ?1")?;
+    let rows = q.query_map([account], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Saves a downloaded message and that it was downloaded, both or neither. Once this returns, the
+/// server's copy may go.
+pub fn keep_popped(db: &mut Connection, account: i64, uidl: &str, mut m: Fetched) -> Result<()> {
+    let tx = db.transaction()?;
+    let (folder, uid) = local_folder(&tx, account, Role::Inbox)?;
+    m.uid = uid;
+    insert(&tx, account, folder, &m, None)?;
+    tx.execute(
+        "INSERT INTO pop_seen (account_id, uidl) VALUES (?1, ?2)",
+        params![account, uidl],
+    )?;
+    Ok(tx.commit()?)
+}
+
+/// Moves a sent message from the outbox to the local Sent folder.
+pub fn keep_sent(db: &mut Connection, account: i64, outbox: i64, mut m: Fetched) -> Result<()> {
+    let tx = db.transaction()?;
+    let (folder, uid) = local_folder(&tx, account, Role::Sent)?;
+    m.uid = uid;
+    insert(&tx, account, folder, &m, None)?;
+    tx.execute("DELETE FROM outbox WHERE id = ?1", [outbox])?;
+    Ok(tx.commit()?)
+}
+
+pub fn move_local(db: &mut Connection, account: i64, ids: &[i64], role: Role) -> Result<()> {
+    let tx = db.transaction()?;
+    for id in ids {
+        let (folder, uid) = local_folder(&tx, account, role)?;
+        tx.execute(
+            "UPDATE messages SET folder_id = ?2, uid = ?3 WHERE id = ?1 AND folder_id != ?2",
+            params![id, folder, uid],
+        )?;
     }
     Ok(tx.commit()?)
 }
@@ -815,6 +902,9 @@ mod tests {
             name: "A".into(),
             from_name: "Ann".into(),
             email: "a@example.test".into(),
+            protocol: Protocol::Imap,
+            provider: None,
+            leave_on_server: true,
             incoming: server(993),
             outgoing: server(465),
         };

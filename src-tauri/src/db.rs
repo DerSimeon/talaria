@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("accounts.sql"),
     include_str!("threads.sql"),
+    include_str!("kinds.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {

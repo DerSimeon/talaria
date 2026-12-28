@@ -73,3 +73,6 @@ dialog::backdrop { background: #0006; }
 dialog h2 { font-size: 1.15rem; margin-bottom: 0.8rem; }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin-top: 1.2rem; }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after, ::backdrop { animation: none !important; transition: none !important; } }
+.tick { display: flex; align-items: flex-start; gap: 0.6rem; }
+.tick input { width: 1.1rem; height: 1.1rem; margin: 0.2rem 0 0; accent-color: var(--accent); flex: none; }
+.tick small { display: block; color: var(--dim); font-size: 0.93rem; }
