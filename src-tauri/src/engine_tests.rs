@@ -25,12 +25,39 @@ fn files() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.mailserver")
 }
 
+/// Tests start together, and a port that was free for one may be handed to the next as well.
+fn free_ports() -> [u16; 5] {
+    static USED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut used = lock(&USED);
+    [(); 5].map(|_| {
+        loop {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            if !used.contains(&port) {
+                used.push(port);
+                return port;
+            }
+        }
+    })
+}
+
 async fn server() -> Mail {
-    let free = [(); 5].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    server_on(free.map(|l| l.local_addr().unwrap().port())).await
+    for _ in 0..3 {
+        // Another program may still take a port before the server does.
+        if let Some(mail) = try_server(free_ports()).await {
+            return mail;
+        }
+    }
+    panic!("the mail server does not start");
 }
 
 async fn server_on(ports: [u16; 5]) -> Mail {
+    let mail = try_server(ports).await;
+    mail.expect("the mail server does not start")
+}
+
+/// Gives up after 40 seconds. Windows takes 2 seconds to refuse a single local connection.
+async fn try_server(ports: [u16; 5]) -> Option<Mail> {
     let jar = files().join("greenmail-2.1.19.jar");
     assert!(jar.exists(), "run `bun run mailserver --prepare` first");
     let root = std::fs::read(files().join("server.der")).unwrap();
@@ -59,19 +86,34 @@ async fn server_on(ports: [u16; 5]) -> Mail {
         .stderr(Stdio::null())
         .spawn()
         .expect("java is needed for these tests");
-    let mail = Mail { java, ports };
-    for port in ports {
-        for _ in 0..200 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let mut mail = Mail { java, ports };
+    let up = async {
+        for port in ports {
+            while tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
-                .is_ok()
+                .is_err()
             {
-                break;
+                if mail.java.try_wait().unwrap().is_some() {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
-    mail
+        true
+    };
+    let up = tokio::time::timeout(Duration::from_secs(40), up).await;
+    up.unwrap_or(false).then_some(mail)
+}
+
+#[tokio::test]
+async fn a_mail_server_without_its_port_is_given_up() {
+    let mut ports = free_ports();
+    let first = try_server(ports).await.expect("the port is free");
+    ports[..3].copy_from_slice(&free_ports()[..3]);
+    let start = std::time::Instant::now();
+    assert!(try_server(ports).await.is_none(), "two servers on one port");
+    assert!(start.elapsed() < Duration::from_secs(45));
+    drop(first);
 }
 
 impl Mail {
