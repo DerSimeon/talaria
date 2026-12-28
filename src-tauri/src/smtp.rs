@@ -1,0 +1,357 @@
+//! Hands one message to the outgoing server and is exact about how far it got.
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use lettre::Address;
+use lettre::transport::smtp::Error;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::ClientId;
+use tokio::time::timeout;
+
+use crate::error::{Fail, Kind, Result};
+use crate::store::{Server, Tls};
+use crate::tls;
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn fail(host: &str, e: &Error) -> Fail {
+    if e.status().is_some() {
+        return Fail::other(format!("{host} refused the message: {}", reason(e)));
+    }
+    if e.is_timeout() {
+        return Fail::timeout(host);
+    }
+    match Fail::network(host, e) {
+        f if f.kind == Kind::Offline && e.is_tls() => Fail::new(Kind::Tls, f.message),
+        f => f,
+    }
+}
+
+fn reason(e: &Error) -> String {
+    std::error::Error::source(e).map_or_else(|| e.to_string(), |s| s.to_string())
+}
+
+async fn within<T>(
+    host: &str,
+    f: impl Future<Output = std::result::Result<T, Error>>,
+) -> Result<T> {
+    timeout(WAIT, f)
+        .await
+        .map_err(|_| Fail::timeout(host))?
+        .map_err(|e| fail(host, &e))
+}
+
+pub async fn connect(server: &Server, password: &str) -> Result<AsyncSmtpConnection> {
+    let host = server.host.as_str();
+    let broken = |e: Error| Fail::new(Kind::Tls, e.to_string());
+    let mut params = TlsParameters::builder(host.to_owned());
+    for der in tls::extra_roots() {
+        params = params.add_root_certificate(Certificate::from_der(der).map_err(broken)?);
+    }
+    let params = params.build_rustls().map_err(broken)?;
+    let hello = ClientId::default();
+    // lettre opens its own connection; this one only finds out which address answers.
+    let at = tls::tcp(host, server.port)
+        .await?
+        .peer_addr()
+        .map_err(|e| Fail::network(host, &e))?;
+    let mut conn = match server.tls {
+        Tls::Implicit => {
+            within(
+                host,
+                AsyncSmtpConnection::connect_tokio1(
+                    at,
+                    Some(tls::CONNECT),
+                    &hello,
+                    Some(params),
+                    None,
+                ),
+            )
+            .await?
+        }
+        Tls::Starttls => {
+            let mut conn = within(
+                host,
+                AsyncSmtpConnection::connect_tokio1(at, Some(tls::CONNECT), &hello, None, None),
+            )
+            .await?;
+            if !conn.can_starttls() {
+                conn.abort().await;
+                return Err(Fail::new(
+                    Kind::Tls,
+                    format!(
+                        "{host} does not offer encryption on this port, so Talaria did not sign in."
+                    ),
+                ));
+            }
+            within(host, conn.starttls(params, &hello)).await?;
+            conn
+        }
+    };
+    debug_assert!(conn.is_encrypted());
+    let login = Credentials::new(server.user.clone(), password.to_owned());
+    match timeout(
+        WAIT,
+        conn.auth(&[Mechanism::Plain, Mechanism::Login], &login),
+    )
+    .await
+    {
+        Err(_) => Err(Fail::timeout(host)),
+        Ok(Ok(_)) => Ok(conn),
+        Ok(Err(e)) if e.is_permanent() => Err(crate::imap::refused(host, &reason(&e), password)),
+        Ok(Err(e)) if e.is_client() => Err(Fail::other(format!(
+            "{host} does not accept a password for sending."
+        ))),
+        Ok(Err(e)) => Err(fail(host, &e)),
+    }
+}
+
+/// `at_data` runs right before the point of no return and must have reached the disk when it
+/// returns. Kind::Uncertain means the server may have the message; any other error means it does not.
+pub async fn deliver(
+    conn: &mut AsyncSmtpConnection,
+    host: &str,
+    from: &Address,
+    to: &[Address],
+    raw: &[u8],
+    at_data: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    within(host, conn.command(Mail::new(Some(from.clone()), vec![]))).await?;
+    for address in to {
+        // One refused address stops the whole message: half a delivery is hard to put right.
+        match timeout(WAIT, conn.command(Rcpt::new(address.clone(), vec![]))).await {
+            Err(_) => return Err(Fail::timeout(host)),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.status().is_some() => {
+                return Err(Fail::other(format!(
+                    "{host} refused the address {address}: {}. Nothing was sent.",
+                    reason(&e)
+                )));
+            }
+            Ok(Err(e)) => return Err(fail(host, &e)),
+        }
+    }
+    within(host, conn.command(Data)).await?;
+    at_data()?;
+    let limit = WAIT * 5 + Duration::from_secs(raw.len() as u64 / 20_000);
+    match timeout(limit, conn.message(raw)).await {
+        Ok(Ok(_)) => Ok(()),
+        // A numbered answer is a clear no. Silence or a lost connection is not an answer.
+        Ok(Err(e)) if e.status().is_some() => Err(fail(host, &e)),
+        _ => Err(Fail::new(
+            Kind::Uncertain,
+            format!("The connection to {host} dropped before it confirmed the message."),
+        )),
+    }
+}
+
+pub fn address(s: &str) -> Result<Address> {
+    let bad = || Fail::other(format!("“{s}” is not a complete email address."));
+    if !s.is_ascii() {
+        return Err(Fail::other(format!(
+            "“{s}” has characters Talaria cannot send to yet."
+        )));
+    }
+    Address::from_str(s).map_err(|_| bad())
+}
+
+/// Reads "Ann <ann@example.com>, bob@example.com". Strict, because a skipped address would go unnoticed.
+pub fn addresses(line: &str) -> Result<Vec<(String, Address)>> {
+    let mut tokens = vec![String::new()];
+    let (mut quoted, mut angled) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angled = true,
+            '>' if !quoted => angled = false,
+            ',' | ';' | '\n' if !quoted && !angled => {
+                tokens.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        tokens.last_mut().expect("never empty").push(c);
+    }
+    let mut out: Vec<(String, Address)> = Vec::new();
+    for token in tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let (name, addr) = match token.split_once('<') {
+            Some((name, rest)) => {
+                let addr = rest.strip_suffix('>').ok_or_else(|| {
+                    Fail::other(format!("“{token}” is not a complete email address."))
+                })?;
+                let name = name.trim().trim_matches('"').replace(['\r', '\n'], " ");
+                (name, addr.trim())
+            }
+            None => (String::new(), token),
+        };
+        out.push((name, address(addr)?));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio_rustls::rustls::{
+        ServerConfig, crypto::aws_lc_rs::default_provider, pki_types::PrivateKeyDer,
+    };
+
+    #[test]
+    fn recipients_are_read_strictly() {
+        let got = addresses("\"Doe, Ann\" <ann@example.test>; bob@example.test,").unwrap();
+        assert_eq!(got[0].0, "Doe, Ann");
+        assert_eq!(got[1].1.to_string(), "bob@example.test");
+        for bad in [
+            "ann",
+            "a@example.test b@example.test",
+            "Ann <a@example.test",
+            "<a@example.test> x",
+            "a@example.test\r\nBcc: x",
+            "ü@example.test",
+        ] {
+            assert!(addresses(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Script {
+        Accept,
+        RejectAfterData,
+        DropAfterData,
+        DropAtData,
+        RejectSecondRecipient,
+    }
+
+    /// A real TLS server that misbehaves on cue, which GreenMail cannot do.
+    async fn fake(script: Script) -> Server {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().to_vec();
+        tls::TEST_ROOTS.lock().unwrap().push(der.clone());
+        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.into()], key)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            drop(listener.accept().await); // the probe
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let mut s = BufReader::new(acceptor.accept(tcp).await.unwrap());
+            s.write_all(b"220 fake\r\n").await.unwrap();
+            let (mut line, mut rcpts) = (String::new(), 0);
+            while s.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let answer: &[u8] = match line.get(..4).unwrap_or("") {
+                    "EHLO" => b"250-fake\r\n250 AUTH PLAIN\r\n",
+                    "AUTH" => b"235 ok\r\n",
+                    "RCPT" => {
+                        rcpts += 1;
+                        if script == Script::RejectSecondRecipient && rcpts == 2 {
+                            b"550 no such user\r\n"
+                        } else {
+                            b"250 ok\r\n"
+                        }
+                    }
+                    "DATA" if script == Script::DropAtData => return,
+                    "DATA" => {
+                        s.write_all(b"354 go\r\n").await.unwrap();
+                        let mut seen = Vec::new();
+                        while !seen.ends_with(b"\r\n.\r\n") {
+                            seen.push(s.read_u8().await.unwrap());
+                        }
+                        match script {
+                            Script::DropAfterData => return,
+                            Script::RejectAfterData => b"554 looks like spam\r\n",
+                            _ => b"250 queued\r\n",
+                        }
+                    }
+                    _ => b"250 ok\r\n",
+                };
+                s.write_all(answer).await.unwrap();
+                line.clear();
+            }
+        });
+        Server {
+            host: "localhost".into(),
+            port,
+            tls: Tls::Implicit,
+            user: "u".into(),
+        }
+    }
+
+    /// Returns the outcome and whether the point of no return was recorded.
+    async fn run(script: Script) -> (Option<Kind>, bool) {
+        let server = fake(script).await;
+        let mut conn = connect(&server, "pw").await.unwrap();
+        let a = |s| address(s).unwrap();
+        let marked = AtomicBool::new(false);
+        let out = deliver(
+            &mut conn,
+            "localhost",
+            &a("me@example.test"),
+            &[a("x@example.test"), a("y@example.test")],
+            b"Subject: x\r\n\r\n.hidden dot\r\n",
+            || {
+                marked.store(true, SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        (out.err().map(|f| f.kind), marked.into_inner())
+    }
+
+    #[tokio::test]
+    async fn only_a_drop_after_the_message_text_is_uncertain() {
+        use Script::*;
+        let (a, b, c, d, e) = tokio::join!(
+            run(Accept),
+            run(RejectAfterData),
+            run(DropAfterData),
+            run(DropAtData),
+            run(RejectSecondRecipient)
+        );
+        assert_eq!(a, (None, true));
+        assert_eq!(b, (Some(Kind::Other), true));
+        assert_eq!(c, (Some(Kind::Uncertain), true));
+        assert_eq!(d, (Some(Kind::Offline), false));
+        assert_eq!(e, (Some(Kind::Other), false));
+    }
+
+    #[tokio::test]
+    async fn no_encryption_means_no_password() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heard = tokio::spawn(async move {
+            drop(listener.accept().await); // the probe
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = BufReader::new(tcp);
+            s.write_all(b"220 plain\r\n").await.unwrap();
+            let (mut all, mut line) = (String::new(), String::new());
+            while s.read_line(&mut line).await.unwrap_or(0) > 0 {
+                all += &line;
+                line.clear();
+                if s.write_all(b"250 AUTH PLAIN\r\n").await.is_err() {
+                    break;
+                }
+            }
+            all
+        });
+        let server = Server {
+            host: "localhost".into(),
+            port,
+            tls: Tls::Starttls,
+            user: "u".into(),
+        };
+        assert_eq!(connect(&server, "pw").await.err().unwrap().kind, Kind::Tls);
+        assert!(!heard.await.unwrap().contains("AUTH"));
+    }
+}

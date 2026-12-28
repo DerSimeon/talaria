@@ -5,7 +5,7 @@ use rusqlite::Connection;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Applied in order; `user_version` records how many have run. Never edit one that has shipped.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("accounts.sql")];
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;

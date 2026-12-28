@@ -1,6 +1,6 @@
 # Talaria design
 
-Status: **waiting for approval.** No interface code is written until this is approved.
+Status: **approved on 2026-12-28.** Built from phase 2 onwards.
 
 Direction: **Mix** (`design/mix.html`, open through any local web server). It joins the top bar of
 Focus with the account buttons and panels of Rail. Earlier rounds, for reference: Postmark, Poste and

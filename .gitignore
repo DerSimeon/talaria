@@ -9,3 +9,6 @@ src-tauri/gen/
 *.pfx
 *.p12
 .playwright-mcp/
+
+# Local test mail server
+.mailserver/

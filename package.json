@@ -7,16 +7,19 @@
     "dev": "bunx --bun vite",
     "build": "bunx --bun vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "mailserver": "bun scripts/mailserver.ts",
+    "test": "bun test src && bun scripts/mailserver.ts --prepare && cargo test --manifest-path src-tauri/Cargo.toml --locked",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
+    "@fontsource-variable/onest": "^6.0.1",
     "@sveltejs/ts-content-mapper": "^0.2.2",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tauri-apps/cli": "^2.13.1",
+    "@types/bun": "^1.5.0",
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "typescript": "^7.1.2",
