@@ -89,7 +89,7 @@ const nav = () => ({
 });
 
 // ---- pieces shared by every direction
-const hit = m => `<button type="button" class="hit" data-do="open" tabindex="${m.id === S.cur ? 0 : -1}" aria-label="${esc(`${m.unread ? 'Unread. ' : ''}${m.from}: ${m.subj}`)}"${m.id === S.cur ? ' aria-current="true"' : ''}></button>`;
+const hit = m => `<button type="button" class="hit" data-do="open" tabindex="${m.id === S.cur ? 0 : -1}" aria-label="${esc(`${m.unread ? 'Unread. ' : ''}${m.from}: ${m.subj}${S.acc === 'all' ? '. ' + acc(m.acc).name : ''}`)}"${m.id === S.cur ? ' aria-current="true"' : ''}></button>`;
 const tick = m => `<button type="button" class="tick" data-do="tick" role="checkbox" aria-checked="${S.sel.has(m.id)}" aria-label="Select ${esc(m.subj)}" tabindex="-1">${icon('check')}</button>`;
 const quick = m => `<span class="quick">${btn('archive', 'archive', 'Archive')}${btn('trash', 'trash', 'Delete')}${btn('unread', 'mail', m.unread ? 'Mark as read' : 'Mark as unread')}</span>`;
 const rowCls = m => `row${m.unread ? ' unread' : ''}${m.id === S.cur ? ' cur' : ''}${S.sel.has(m.id) ? ' sel' : ''}`;
@@ -111,7 +111,7 @@ const nothing = () => S.state === 'loading'
 const MS = 180, EASE = 'cubic-bezier(.2,.7,.2,1)';
 function render() {
   const was = new Map([...document.querySelectorAll('#list [data-id]')].map(e => [e.dataset.id, e.getBoundingClientRect().top]));
-  const f = document.activeElement, key = f?.closest('#side,#list,#reader,#bulk') && f.dataset.do, fid = f?.closest('[data-id]')?.dataset.id;
+  const f = document.activeElement, key = f?.closest('#side,#barl,#list,#reader,#bulk') && f.dataset.do, fid = f?.closest('[data-id]')?.dataset.id;
   const items = visible();
   if (!items.some(m => m.id === S.cur)) { S.cur = items[0]?.id ?? null; if (!S.cur) S.open = false; }
   const m = M.find(x => x.id === S.cur);
@@ -211,7 +211,7 @@ function answer(kind, m) {
 }
 function go(act, id) {
   const [a, x] = act.split(':'), m = M.find(k => k.id === (id ?? S.cur)), n = targets(id).length, many = n > 1 ? `${n} messages` : 'Message';
-  const list = visible(), at = list.findIndex(k => k.id === S.cur), move = s => { const t = list[Math.min(list.length - 1, Math.max(0, at + s))]; if (t) { S.cur = t.id; if (S.open && !UI.inline && !single()) t.unread = 0; if (UI.inline || UI.sheet && !S.open) S.open = UI.sheet ? false : S.open && t.id === lastOpen; render(); const h = $('.row.cur .hit'); h?.focus({ preventScroll: true }); h?.closest('.row').scrollIntoView({ block: 'nearest' }); } };
+  const list = visible(), at = list.findIndex(k => k.id === S.cur), move = s => { const t = list[Math.min(list.length - 1, Math.max(0, at + s))]; if (t) { S.cur = t.id; if (!UI.inline && !UI.sheet && !single()) S.open = true; if (S.open && !UI.inline && !single()) t.unread = 0; if (UI.inline || UI.sheet && !S.open) S.open = UI.sheet ? false : S.open && t.id === lastOpen; render(); const h = $('.row.cur .hit'); h?.focus({ preventScroll: true }); h?.closest('.row').scrollIntoView({ block: 'nearest' }); } };
   switch (a) {
     case 'open': if (!m) return; if (m.draft) { M = M.filter(k => k !== m); compose(m.draft); return render(); } if (UI.inline && S.open && S.cur === m.id) S.open = false; else { S.cur = m.id; S.open = true; m.unread = 0; } return render();
     case 'back': S.open = false; render(); return $('.row.cur .hit')?.focus();
@@ -235,7 +235,7 @@ function go(act, id) {
     case 'fmt': $('#cbody').focus(); return document.execCommand(x);
     case 'unatt': draft.att.splice(+x, 1); return showAtt();
     case 'preview': return dialog(esc(m.att[x][0]), `<div class="preview">${VIEW[m.att[x][2]] || VIEW.text}</div>`);
-    case 'settings': return settings(); case 'help': return help(); case 'closed': return $('#dialog').close();
+    case 'settings': return UI.settings ? UI.settings() : settings(); case 'help': return help(); case 'closed': return $('#dialog').close();
     case 'search': return $('#q').focus();
   }
 }
@@ -248,7 +248,7 @@ function start(ui) {
     const slot = e.ctrlKey && !e.altKey && ['all', ...ACC.map(a => a.id)][e.key - 1];
     if (slot && !$('#dialog').open) { e.preventDefault(); return go('acc:' + slot); }
     if (e.ctrlKey || e.metaKey || e.altKey || $('#dialog').open) return;
-    if (e.key === 'Escape') { if (draft) keep(); else if (e.target.id === 'q') { go('clearq'); e.target.blur(); } else if (S.sel.size) go('clear'); else if (S.open) go('back'); return; }
+    if (e.key === 'Escape') { if (draft) keep(); else if (UI.esc?.()) return; else if (e.target.id === 'q') { go('clearq'); e.target.blur(); } else if (S.sel.size) go('clear'); else if (S.open) go('back'); return; }
     if (e.target.closest('input,select,textarea,[contenteditable]')) return;
     if (map[e.key]) { e.preventDefault(); go(map[e.key]); }
   });

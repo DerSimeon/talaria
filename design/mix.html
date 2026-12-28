@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talaria Mix</title>
+<meta name="claude:search" content="Interactive mockup of a customizable desktop email client. A top bar sits over grey panels, and a side panel switches between three account selectors, three folder layouts and three mail layouts while you watch. Also theme, accent, density and text size, keyboard shortcuts, the composer and undo send. Sample mail only.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..700&display=swap">
+<link rel="stylesheet" href="base.css">
+<style>
+:root{--tone:light-dark(color-mix(in oklab,var(--accent) 6%,#efeff0),color-mix(in oklab,var(--accent) 5%,#0c0d0e));--bg:light-dark(#fff,#212225);--ink:light-dark(#1d1e20,#ebecee);--dim:light-dark(#5b5f66,#a7abb3);--line:light-dark(#e3e4e6,#383a3f);--soft:light-dark(#f3f3f4,#2b2c30);--hover:light-dark(#0000000c,#ffffff14);--sheet:light-dark(#fff,#27282b);--pick:color-mix(in oklab,var(--accent) 13%,var(--bg));--pop:light-dark(#27282b,#f1f2f3);--popink:light-dark(#fff,#1d1e20);--runbar:light-dark(#fff,#1d1e20);--warn:light-dark(#fdf0d5,#463815);--warnink:light-dark(#4a3300,#fbe6b4);--bad:light-dark(#b3261e,#ffaaa2);--r:8px}
+body{font-family:Onest,"Segoe UI",sans-serif;font-size:.97rem;background:var(--tone);display:grid;grid-template:auto auto minmax(0,1fr)/auto minmax(0,1fr) auto;grid-template-areas:"bar bar bar" "left ban cust" "left main cust";padding:0 .5rem .5rem}
+/* Top bar */
+#bar{grid-area:bar;display:flex;align-items:center;gap:.6rem;padding:.5rem .2rem}
+#barl{display:flex;align-items:center;gap:.8rem;flex:1}
+#barl h1{font-size:1.120rem;font-weight:650;padding:0 .5rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who-am{display:flex;align-items:center;gap:.6rem;min-height:2.400rem;padding:.2rem .7rem;border:0;border-radius:var(--r);background:var(--bg);font-weight:650;white-space:nowrap;flex:none}.who-am:hover{filter:brightness(.97)}.who-am>.i{color:var(--dim)}
+.stack{display:flex}.stack .dot{width:.7rem;height:.7rem;margin-right:-.2rem;box-shadow:0 0 0 2px var(--bg)}.stack .dot:last-child{margin:0}
+.tabs{display:flex;gap:.1rem;overflow-x:auto;padding:3px}.tabs button{padding:.42rem .75rem;border:0;border-radius:var(--r);background:none;color:var(--dim);white-space:nowrap;flex:none}.tabs button:hover{background:var(--hover);color:var(--ink)}.tabs button[aria-current]{color:var(--ink);font-weight:650;background:var(--bg)}.tabs .n{margin-left:.4rem;color:var(--accent)}
+.n{font-variant-numeric:tabular-nums;font-weight:650}
+.find{display:flex;align-items:center;gap:.5rem;width:16rem;padding:0 .7rem;color:var(--dim);background:var(--bg);border-radius:var(--r)}.find:focus-within{outline:2px solid var(--accent)}.find input{flex:1;height:2.400rem;border:0;background:none;outline:0;color:var(--ink)}
+#right{display:flex;align-items:center;gap:.1rem;flex:none}#right .tb{margin-left:.4rem}#right .ib[aria-expanded=true]{background:var(--bg)}
+#menu{position:fixed;inset:3.500rem auto auto .7rem;width:min(23rem,calc(100vw - 1.4rem));margin:0;padding:.4rem;border:1px solid var(--line);border-radius:10px;background:var(--sheet);color:var(--ink);box-shadow:0 16px 48px #0000003d}
+#menu button{display:grid;grid-template-columns:1rem minmax(0,1fr) auto auto;gap:0 .7rem;align-items:center;width:100%;padding:.5rem .7rem;border:0;border-radius:var(--r);background:none;text-align:left}#menu button:hover{background:var(--hover)}#menu button[aria-current]{background:var(--pick)}#menu small{grid-column:2;color:var(--dim);font-size:.9rem;overflow:hidden;text-overflow:ellipsis}#menu .n{color:var(--accent)}#menu kbd{color:var(--dim);font-size:.87rem}
+/* Left side: account selector, then folders */
+#side{grid-area:left;display:flex;min-height:0}#side:not(:empty){margin-right:.5rem;gap:.3rem}
+#side>nav{overflow-y:auto;padding:4px}
+.rail{display:flex;flex-direction:column;align-items:center;gap:.4rem;width:4.700rem}
+.rail button{position:relative;display:grid;justify-items:center;gap:.2rem;width:100%;padding:.35rem 0;border:0;border-radius:var(--r);background:none;font-size:.87rem;color:var(--dim);flex:none}.rail button>span{max-width:100%;line-height:1.200;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+.rail button>.badge{display:grid;place-items:center;width:2.700rem;height:2.700rem;margin:4px;border-radius:14px;font-weight:650;font-size:1.100rem;background:var(--me);color:light-dark(#fff,#15161a);overflow:visible}
+.rail button:hover .badge{filter:brightness(1.1)}.rail button[aria-current]{color:var(--ink);font-weight:650}.rail button[aria-current] .badge{box-shadow:0 0 0 2px var(--tone),0 0 0 4px var(--me)}
+.rail sup{position:absolute;top:.1rem;right:.45rem;min-width:1.350rem;height:1.350rem;padding:0 .3rem;border-radius:9px;background:var(--ink);color:var(--bg);box-shadow:0 0 0 2px var(--tone);font-size:.87rem;line-height:1.350rem;font-weight:650;text-align:center}
+.names{width:13.500rem;display:flex;flex-direction:column;gap:.1rem}
+.names button{display:flex;align-items:center;gap:.7rem;min-height:2.250rem;padding:.25rem .65rem;border:0;border-radius:var(--r);background:none;text-align:left;flex:none}.names button:hover{background:var(--hover)}.names button[aria-current]{background:var(--bg);font-weight:650}.names .i{width:1.150rem;height:1.150rem}.names button[aria-current] .i{color:var(--accent)}.names .n{margin-left:auto}
+.names.people .t{display:grid;line-height:1.300}.names.people .t>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.names small{font-size:.87rem;font-weight:400;color:var(--dim)}
+#side.join{flex-direction:column;gap:.9rem}#side.join>nav{flex:0 1 auto}
+.strip{display:flex;flex-direction:column;gap:.25rem;width:3.300rem}
+.strip button{position:relative;display:grid;place-items:center;width:2.700rem;height:2.600rem;border:0;border-radius:var(--r);background:none;color:var(--dim);flex:none}.strip button:hover{background:var(--hover);color:var(--ink)}.strip button[aria-current]{background:var(--bg);color:var(--accent)}.strip .n{position:absolute;top:.05rem;right:.1rem;min-width:1.150rem;padding:0 .2rem;border-radius:7px;font-size:.87rem;line-height:1.150rem;background:var(--ink);color:var(--bg)}
+#banner{grid-area:ban;border-radius:var(--r);margin-bottom:.5rem}
+/* Mail: right, below, full */
+#main{grid-area:main;display:grid;gap:.5rem;position:relative}
+[data-mail=right] #main{grid-template:minmax(0,1fr)/minmax(18rem,25rem) minmax(0,1fr)}
+[data-mail=below] #main{grid-template:minmax(0,2fr) minmax(0,3fr)/minmax(0,1fr)}
+[data-mail=full] #main{grid-template:minmax(0,1fr)/minmax(0,1fr)}
+#mid,#reader{background:var(--bg);border-radius:10px}#mid{position:relative;overflow:hidden}
+[data-mail=full] #reader{position:absolute;inset:0;display:none;z-index:2}[data-mail=full][data-open=true] #reader{display:block}[data-mail=full][data-open=true] #mid{visibility:hidden}
+#list{height:100%;overflow-y:auto;padding:0 .4rem 5rem}.day h2{padding:.9rem .7rem .3rem;font-size:.93rem;font-weight:600;color:var(--dim)}
+.row{display:grid;align-items:center;padding:var(--pad) .7rem;border-radius:var(--r);gap:0 .75rem}.row:hover{background:var(--hover)}.row.cur,.row.sel{background:var(--pick)}
+[data-rows=two] .row{grid-template:"f who time" "f sub end"/2.300rem minmax(0,1fr) auto}
+[data-rows=one] .row{grid-template:"f who sub end time"/1.900rem 11rem minmax(0,1fr) auto 3.100rem}
+.row .face,.row .tick{grid-area:f}.row .tick{justify-self:center;background:var(--bg)}.row .who{grid-area:who}.row .sub{grid-area:sub}.row .end{grid-area:end}.row time{grid-area:time;text-align:right}
+[data-rows=one] .row .face{width:1.900rem;height:1.900rem}[data-rows=two] .row .tag em{display:none}
+.row:hover .face,body[data-sel=true] .row .face{opacity:0}[data-faces=off] .row .face{display:none}[data-faces=off] .row{padding-left:.5rem}[data-faces=off][data-rows=two] .row{grid-template-columns:1.250rem minmax(0,1fr) auto}[data-faces=off][data-rows=one] .row{grid-template-columns:1.250rem 11rem minmax(0,1fr) auto 3.100rem}
+.row :is(.who,.sub){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row .sub{color:var(--dim)}.row .sub b{font-weight:450;color:var(--ink)}[data-snip=off] .row .snip{display:none}
+.row time,.row .end{color:var(--dim);font-size:.93rem;font-variant-numeric:tabular-nums}.row .end{display:flex;gap:.5rem;align-items:center;justify-self:end}.row .end .i{width:1rem;height:1rem}
+.unread .who,.unread .sub b{font-weight:680}.unread time{color:var(--accent);font-weight:650}
+.row .quick{position:absolute;right:.4rem;bottom:.2rem;background:var(--sheet);border-radius:var(--r);box-shadow:0 0 0 1px var(--line)}[data-rows=one] .row:hover .end{visibility:hidden}[data-rows=one] .row .quick{right:4.200rem;bottom:auto}
+#bulk{position:absolute;left:50%;translate:-50%;bottom:.7rem;z-index:3;width:max-content;max-width:calc(100% - 1rem)}
+#reader{overflow-y:auto}.page .tools{position:sticky;top:0;z-index:1;background:var(--bg);padding:.45rem .8rem;border-bottom:1px solid var(--line)}
+.backb,.step{display:none}[data-mail=full] .backb{display:inline-grid}[data-mail=full] .step{display:flex;align-items:center;color:var(--dim)}
+.in{padding:0 clamp(1rem,2.600vw,2.200rem) 5rem;max-width:56rem}[data-mail=full] .in{margin:auto}.in h2{font-size:1.600rem;line-height:1.220;font-weight:650;letter-spacing:-.02em;margin:1.400rem 0 1.500rem;text-wrap:balance}
+#composer{inset:8vh 0 auto;margin:auto;width:min(46rem,calc(100vw - 24px));height:min(40rem,86vh);border-radius:12px;border:1px solid var(--line)}
+/* Customize: takes its own column so every change stays visible */
+#custom{grid-area:cust;width:21.500rem;margin-left:.5rem;overflow-y:auto;background:var(--sheet);border-radius:10px}
+#custom header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:.45rem .5rem .45rem 1.100rem;background:var(--sheet);border-bottom:1px solid var(--line)}#custom h2{font-size:1.100rem}
+#custom .set{padding:1rem 1.100rem;gap:1.200rem}#custom legend{width:100%;margin-bottom:.4rem;color:var(--ink);font-weight:600}#custom hr{width:100%;margin:0;border:0;border-top:1px solid var(--line)}
+.look3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}.look3 legend{grid-column:1/-1;float:none;margin:0!important}
+.look3 span{padding:.3rem;text-align:center;font-size:.93rem}.look3 svg{display:block;width:100%;height:auto;margin-bottom:.25rem;border-radius:5px;background:light-dark(#dfe0e3,#141517)}
+.look3 .p{fill:light-dark(#fff,#2f3136)}.look3 .g{fill:light-dark(#a3a7af,#6d717a)}.look3 .a{fill:var(--accent)}#custom .look3 input:checked+span{background:none;color:var(--ink);font-weight:650;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+#custom p{color:var(--dim);font-size:.93rem}
+@media(max-width:1000px){#custom{position:fixed;z-index:15;top:.5rem;right:.5rem;bottom:.5rem;width:min(21.5rem,calc(100vw - 1rem));box-shadow:0 18px 60px #0006}}
+@media(max-width:900px){#bar{flex-wrap:wrap}#barl{flex:1 1 100%}.find{flex:1}}
+@media(max-width:520px){#barl{flex-wrap:wrap;gap:.3rem}}
+</style>
+</head>
+<body>
+<div id="bar"><div id="barl"></div><label class="find"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 100 14 7 7 0 000-14zM16 16l5 5"/></svg><input id="q" type="search" placeholder="Search mail" aria-label="Search mail" autocomplete="off"></label><span id="right"></span></div>
+<div id="menu" popover aria-label="Accounts"></div>
+<div id="side"></div>
+<div id="banner" role="status" hidden></div>
+<div id="main"><section id="mid" aria-label="Messages"><div id="list"></div><div id="bulk" role="toolbar" aria-label="Selected messages" hidden></div></section><main id="reader" aria-label="Open message"></main></div>
+<aside id="custom" aria-label="Customize" hidden></aside>
+<section id="composer" aria-label="Write a message" hidden></section><div id="toasts" role="status"></div><dialog id="dialog" aria-label="Panel"></dialog>
+<script src="core.js"></script>
+<script>
+{
+  const FIRST = { accounts: 'rail', folders: 'tabs', mail: 'right', tint: 'on', faces: 'on', snip: 'on', theme: 'system', accent: 0, density: 'regular', size: 15, motion: 'on', delay: 10 };
+  const PARTS = {
+    accounts: ['Accounts', [['rail', 'Buttons'], ['list', 'List'], ['menu', 'Menu']]],
+    folders: ['Folders', [['tabs', 'Tabs'], ['names', 'Sidebar'], ['icons', 'Icons']]],
+    mail: ['Mail', [['right', 'Split'], ['below', 'Stacked'], ['full', 'Full']]]
+  };
+  const KEY = 'talaria-mix';
+  Object.assign(S, FIRST);
+  try { const old = JSON.parse(localStorage.getItem(KEY)) || {}; for (const k in FIRST) if (typeof old[k] === typeof FIRST[k] && (!PARTS[k] || PARTS[k][1].some(o => o[0] === old[k]))) S[k] = old[k]; } catch {}
+
+  // What fits: narrow windows show one mail panel and fold wide side columns away. The saved choice is kept.
+  const now = () => ({ accounts: innerWidth < 760 && S.accounts === 'list' ? 'menu' : S.accounts, folders: innerWidth < 760 && S.folders === 'names' ? 'tabs' : S.folders, mail: innerWidth <= 1000 ? 'full' : S.mail });
+  const R = (x, y, w, h, c, r = 1.5) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" class="${c}"/>`;
+  const rows = (x, y, w, n, gap = 7) => Array.from({ length: n }, (_, i) => R(x, y + i * gap, w, 3, 'g')).join('');
+  const PIC = {
+    rail: R(5, 12, 9, 9, 'a', 3) + R(5, 25, 9, 9, 'g', 3) + R(5, 38, 9, 9, 'g', 3) + R(20, 12, 60, 42, 'p', 3),
+    list: R(5, 13, 4, 4, 'a', 2) + R(12, 13, 17, 4, 'a') + R(5, 23, 4, 4, 'g', 2) + R(12, 23, 17, 4, 'g') + R(5, 33, 4, 4, 'g', 2) + R(12, 33, 17, 4, 'g') + R(35, 12, 45, 42, 'p', 3),
+    menu: R(5, 12, 75, 42, 'p', 3) + R(5, 3, 22, 6, 'a', 2) + R(5, 12, 30, 27, 'g', 3) + R(9, 17, 18, 3, 'p') + R(9, 24, 18, 3, 'p') + R(9, 31, 18, 3, 'p'),
+    tabs: R(5, 12, 75, 42, 'p', 3) + R(5, 4, 14, 4, 'a') + R(23, 4, 12, 4, 'g') + R(39, 4, 12, 4, 'g') + R(55, 4, 12, 4, 'g'),
+    names: R(32, 5, 48, 49, 'p', 3) + R(5, 8, 22, 4, 'a') + rows(5, 17, 17, 4),
+    icons: R(19, 5, 61, 49, 'p', 3) + R(6, 8, 7, 7, 'a', 2) + R(6, 20, 7, 7, 'g', 2) + R(6, 32, 7, 7, 'g', 2) + R(6, 44, 7, 7, 'g', 2),
+    right: R(5, 5, 28, 49, 'p', 3) + R(36, 5, 44, 49, 'p', 3) + R(8, 10, 22, 6, 'a') + rows(8, 21, 22, 4) + rows(41, 12, 30, 4),
+    below: R(5, 5, 75, 21, 'p', 3) + R(5, 29, 75, 25, 'p', 3) + R(9, 9, 67, 4, 'a') + rows(9, 16, 67, 1) + rows(10, 35, 45, 2),
+    full: R(5, 5, 75, 49, 'p', 3) + R(9, 10, 67, 4, 'a') + rows(9, 18, 67, 5)
+  };
+  const three = k => `<fieldset class="look3"><legend>${PARTS[k][0]}</legend>${PARTS[k][1].map(([v, t]) => `<label><input type="radio" name="${k}" id="${k}-${v}" value="${v}"${S[k] === v ? ' checked' : ''}><span><svg viewBox="0 0 85 59" aria-hidden="true">${PIC[v]}</svg>${t}</span></label>`).join('')}</fieldset>`;
+  const onoff = [['on', 'On'], ['off', 'Off']];
+  const panel = $('#custom');
+  const fill = () => { panel.innerHTML = `<header><h2>Customize</h2>${btn('settings', 'close', 'Close')}</header><div class="set">${three('accounts')}${three('folders')}${three('mail')}<hr>${seg('theme', 'Theme', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])}${seg('tint', 'Use each account’s colour', onoff)}${seg('accent', 'Accent', UI.accents.map((a, i) => [i, a[0]]))}${S.tint === 'on' ? '<p>The accent applies in All inboxes. Each account brings its own colour.</p>' : ''}<hr>${seg('density', 'Density', [['compact', 'Compact'], ['regular', 'Regular'], ['roomy', 'Roomy']])}${seg('size', 'Text size', [[14, 'Small'], [15, 'Medium'], [17, 'Large']])}${seg('faces', 'Sender initials', onoff)}${seg('snip', 'Message preview', onoff)}${seg('motion', 'Motion', onoff)}<hr>${seg('delay', 'Undo send', [[0, 'Off'], [5, '5 s'], [10, '10 s'], [30, '30 s']])}${seg('state', 'Preview a state', [['normal', 'Normal'], ['loading', 'Loading'], ['empty', 'Empty'], ['offline', 'Offline'], ['signin', 'Sign-in expired'], ['error', 'Error']])}<button type="button" class="tb" id="reset">Reset to defaults</button><p>Sample mail in a design mockup. Nothing is sent.</p></div>`; };
+  const toggle = () => {
+    panel.hidden = !panel.hidden; $('#right [data-do=settings]').setAttribute('aria-expanded', !panel.hidden);
+    if (panel.hidden) return $('#right [data-do=settings]').focus();
+    fill(); if (!calm()) panel.animate([{ opacity: 0, transform: 'translateX(24px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: EASE });
+    panel.querySelector('input:checked').focus({ preventScroll: true });
+  };
+  const cur = on => on ? ' aria-current="true"' : '';
+  const nOf = x => x.warn ? '<span class="n">Sign in</span>' : x.n ? `<span class="n">${x.n}</span>` : '';
+  const ACCOUNTS = {
+    rail: n => `<nav class="rail" aria-label="Accounts">${n.accounts.map((x, i) => `<button type="button" data-do="acc:${x.id}" title="${x.addr || 'All accounts'} (Ctrl ${i + 1})"${cur(x.on)} style="--me:${x.c ? ld(x.c) : 'light-dark(#43474f,#d3d6dd)'}"><span class="badge">${x.ini || icon('inbox')}</span>${x.warn ? '<sup title="Sign in again">!</sup>' : x.n ? `<sup>${x.n}</sup>` : ''}<span>${x.id === 'all' ? 'All' : x.name}</span></button>`).join('')}</nav>`,
+    list: n => `<nav class="names people" aria-label="Accounts">${n.accounts.map(x => `<button type="button" data-do="acc:${x.id}"${cur(x.on)}>${dot(x.id)}<span class="t"><span>${x.name}</span>${x.addr ? `<small>${x.addr}</small>` : ''}</span>${nOf(x)}</button>`).join('')}</nav>`,
+    menu: () => ''
+  };
+  const FOLDERS = {
+    names: n => `<nav class="names" aria-label="Folders">${n.boxes.map(x => `<button type="button" data-do="box:${x.id}"${cur(x.on)}>${icon(BICON[x.id])}${x.name}${nOf(x)}</button>`).join('')}</nav>`,
+    icons: n => `<nav class="strip" aria-label="Folders">${n.boxes.map(x => `<button type="button" data-do="box:${x.id}"${cur(x.on)} title="${x.name}" aria-label="${x.name}${x.n ? `, ${x.n}` : ''}">${icon(BICON[x.id])}${nOf(x)}</button>`).join('')}</nav>`,
+    tabs: () => ''
+  };
+  const bar = (n, w) => { const a = n.accounts.find(x => x.on);
+    return (w.accounts === 'menu' ? `<button type="button" class="who-am" popovertarget="menu" aria-label="Switch account, now ${a.name}"><span class="stack">${a.id === 'all' ? ACC.map(x => dot(x.id)).join('') : dot(a.id)}</span>${a.name}${icon('down')}</button>` : `<h1>${a.name}</h1>`) +
+      (w.folders === 'tabs' ? `<nav class="tabs" aria-label="Folders">${n.boxes.map(x => `<button type="button" data-do="box:${x.id}"${cur(x.on)}>${x.name}${nOf(x)}</button>`).join('')}</nav>` : ''); };
+
+  const fit = () => { const w = now(); Object.assign(document.body.dataset, { mail: w.mail, rows: w.mail === 'right' || innerWidth < 900 ? 'two' : 'one', faces: S.faces, snip: S.snip });
+    Object.assign(UI, { sheet: w.mail === 'full', follow: S.tint === 'on', faces: S.faces === 'on', enter: w.mail === 'full' ? 'translateY(12px)' : '' }); };
+  const apply = () => { fit(); look(); render(); };
+  UI = {
+    one: 1000, composerFrom: 'translateY(16px)', settings: toggle, esc: () => !panel.hidden && (toggle(), true),
+    accents: [['Graphite', '#43474f', '#d3d6dd', '#fff', '#1d1e20'], ['Blue', '#2461c4', '#8db8ff', '#fff', '#0b1c38'], ['Iris', '#4056c9', '#a9b7ff', '#fff', '#10163a'], ['Teal', '#0b7265', '#6fd6c5', '#fff', '#04241f'], ['Rust', '#b24a0c', '#ffb07a', '#fff', '#331300']],
+    side: n => { const w = now(); $('#barl').innerHTML = bar(n, w); $('#side').className = w.accounts === 'list' && w.folders === 'names' ? 'join' : ''; return ACCOUNTS[w.accounts](n) + FOLDERS[w.folders](n); },
+    menu: n => n.accounts.map((a, i) => `<button type="button" data-do="acc:${a.id}"${cur(a.on)}>${dot(a.id)}<b>${a.name}</b><span class="n">${a.warn ? 'Sign in' : a.n || ''}</span><kbd>Ctrl ${i + 1}</kbd><small>${a.addr || 'Everything in one list'}</small></button>`).join(''),
+    list: g => g.map(x => `<section class="day"><h2>${dayName(x.d)}</h2>${x.items.map(UI.row).join('')}</section>`).join(''),
+    row: m => `<div class="${rowCls(m)}" data-id="${m.id}">${hit(m)}${face(m.from)}${tick(m)}<span class="who">${esc(m.from)}</span><time>${m.t}</time><span class="sub"><b>${esc(m.subj)}</b><span class="snip">${esc(snip(m))}</span></span><span class="end">${m.att.length ? icon('clip') : ''}${tag(m)}</span>${quick(m)}</div>`,
+    reader: m => { const v = visible(), i = v.indexOf(m) + 1; return `<div class="page">${tools(m).replace('<span class="gap"></span>', `<span class="gap"></span><span class="step">${i} of ${v.length}${btn('prev', 'up', 'Previous (K)')}${btn('next', 'down', 'Next (J)')}</span>`)}<div class="in"><h2>${esc(m.subj)}</h2>${thread(m)}</div></div>`; }
+  };
+  document.getElementById('right').innerHTML = btn('help', 'keys', 'Keyboard shortcuts') + btn('settings', 'gear', 'Customize') + `<button type="button" class="tb main" data-do="compose">${icon('pen')}Write</button>`;
+  const want = S.accent; fit(); start(UI); S.accent = want; apply();
+
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(Object.keys(FIRST).map(k => [k, S[k]])))); } catch {} };
+  panel.addEventListener('change', e => {
+    const k = e.target.name; S[k] = ['accent', 'size', 'delay'].includes(k) ? +e.target.value : e.target.value;
+    if (k === 'mail') S.open = S.mail !== 'full' && innerWidth > 1000;
+    save(); apply();
+    if (k === 'tint') { const id = e.target.id; fill(); document.getElementById(id).focus(); }
+    if (PARTS[k] && !calm()) (k === 'mail' ? $('#main') : k === 'folders' && S.folders === 'tabs' || k === 'accounts' && S.accounts === 'menu' ? $('#barl') : $('#side')).animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: EASE });
+  });
+  panel.addEventListener('click', e => { if (e.target.id === 'reset') { Object.assign(S, FIRST, { state: 'normal' }); S.open = innerWidth > 1000; save(); apply(); fill(); document.getElementById('reset').focus(); } });
+  let was = JSON.stringify(now()); addEventListener('resize', () => { const w = JSON.stringify(now()); if (w !== was && now().mail === 'full') S.open = false; was = w; apply(); });
+}
+</script>
+</body>
+</html>

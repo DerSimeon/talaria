@@ -1,32 +1,37 @@
 # Talaria design
 
-Status: **waiting for approval.** No interface code is written until one direction is picked.
+Status: **waiting for approval.** No interface code is written until this is approved.
 
-Round one (Postmark, Poste, Slipstream) was rejected for its colours, layouts and account selection.
-Round two is in `design/`: open `tree.html`, `focus.html` or `rail.html` through any local web server.
+Direction: **Mix** (`design/mix.html`, open through any local web server). It joins the top bar of
+Focus with the account buttons and panels of Rail. Earlier rounds, for reference: Postmark, Poste and
+Slipstream were rejected for colour, layout and account selection; Tree, Focus and Rail led to Mix.
 
-## The three directions
+## Layout is the user's choice
 
-| | Tree | Focus | Rail |
+Three independent settings, 27 combinations. Each controls its own region and never reads the others.
+
+| Part | Default | Second | Third |
 |---|---|---|---|
-| Accounts | Listed under each folder in the sidebar | Menu in the top left | Column of large buttons on the far left |
-| Opened message | Pane on the right or below | Fills the window | Pane on the right |
-| Folders | Sidebar | Tabs along the top | Sidebar for the chosen account |
-| Colour | Greys, one blue accent | Near-monochrome, iris accent | Greys; accent and frame follow the account |
-| Type | Segoe UI Variable | Geist | Onest |
-| Best for | Many accounts, mouse and keyboard | Keyboard users, small windows | Keeping two to six accounts apart |
+| Accounts | **Buttons**: coloured column on the left | List: names and addresses | Menu: in the top bar |
+| Folders | **Tabs**: in the top bar | Sidebar: icons and names | Icons: narrow column |
+| Mail | **Split**: list beside the message | Stacked: list above the message | Full: message fills the panel |
 
-**Recommended: Tree.** Every account is one click away with its unread count, it scales past six
-accounts, and it is the only one of the three that supports the reading pane positions in the spec
-without a second layout.
+The top bar always holds the account name, search, shortcuts, Customize and Write.
 
-## Shared by all three
+Customize opens as its own column, so each change is visible as it is made. It also sets theme, accent,
+account colours, density, text size, sender initials, message preview, motion and undo delay.
 
-**Colour.** Neutral greys carry the frame. The accent marks only the primary button, the selection and
-unread mail. Each account has its own colour, always shown with its name or in a labelled place, so
-colour is never the only signal. All text meets WCAG AA in light and dark.
+Below 1000 px one mail panel shows at a time. Below 760 px List becomes Menu and Sidebar becomes Tabs.
+The saved choice is kept and returns when the window is wide enough.
 
-**Type.** 15 px base, adjustable. Subject 24 to 26 px. Nothing under 13 px. Lines of mail stop at 66 characters.
+## Shared by every layout
+
+**Colour.** Neutral greys carry the frame. With one account open, the accent and a light frame tint take
+that account's colour; this can be turned off. The accent marks only the primary button, the selection and
+unread mail. Each account has its own colour, shown with its name wherever there is room. Split rows
+show only the dot; the name is in the open message and is read out by screen readers. All text meets WCAG AA in light and dark.
+
+**Type.** Onest, bundled with the app. 15 px base, adjustable. Subject 24 to 26 px. Nothing under 13 px. Lines of mail stop at 66 characters.
 
 **Density.** Compact, regular and roomy change row padding only.
 
